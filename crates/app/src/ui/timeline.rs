@@ -766,6 +766,7 @@ impl MatrixApp {
                 let id = message.id.clone();
                 let key = reaction.key.clone();
                 let action = if reaction.mine { "Remove" } else { "Add" };
+                let reacted_by = self.reacted_by(reaction);
                 chips = chips.child(
                     Button::new(SharedString::from(format!("reaction-{}-{}", id, key)))
                         .outline()
@@ -777,11 +778,8 @@ impl MatrixApp {
                         .selected(reaction.mine)
                         .toggled(reaction.mine)
                         .tab_stop(stops)
-                        .accessibility_label(format!(
-                            "{action} {} reaction, {} people",
-                            key, reaction.count
-                        ))
-                        .tooltip(format!("{action} {} reaction", key))
+                        .accessibility_label(format!("{action} {key} reaction. {reacted_by}"))
+                        .tooltip(reacted_by)
                         .disabled(disabled)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.timeline_action(
@@ -909,6 +907,54 @@ impl MatrixApp {
             .into_any_element()
     }
 
+    /// Who reacted with `reaction`, by display name, for its tooltips.
+    pub(crate) fn reacted_by(&self, reaction: &twayblade_core::conversation::Reaction) -> String {
+        let you = reaction.senders.contains(&self.snapshot.user_id)
+            || (reaction.senders.is_empty() && reaction.mine);
+        let mut others: Vec<String> = reaction
+            .senders
+            .iter()
+            .filter(|sender| **sender != self.snapshot.user_id)
+            .map(|sender| self.reader_name(sender))
+            .collect();
+        others.sort_by_key(|name| name.to_lowercase());
+        let unnamed = reaction
+            .count
+            .saturating_sub(others.len() + usize::from(you));
+        reacted_by_text(&reaction.key, &others, you, unnamed)
+    }
+
+    /// Everyone who reacted to `message`, grouped by emoji in chip order:
+    /// you first, then others by name.
+    fn reaction_rows(&self, message: &crate::backend::Message) -> Vec<ReactionRow> {
+        let mut rows = Vec::new();
+        for reaction in &message.reactions {
+            let mut people: Vec<(bool, String)> = reaction
+                .senders
+                .iter()
+                .map(|sender| {
+                    let mine = *sender == self.snapshot.user_id;
+                    let name = if mine {
+                        "You".to_owned()
+                    } else {
+                        self.reader_name(sender)
+                    };
+                    (mine, name)
+                })
+                .collect();
+            people.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+            });
+            rows.extend(people.into_iter().map(|(mine, name)| ReactionRow {
+                key: reaction.key.clone(),
+                name,
+                mine,
+            }));
+        }
+        rows
+    }
+
     /// Right-click actions for one message: the hover bar's actions plus
     /// copying, in the order Messages and Slack use.
     fn message_menu(
@@ -937,7 +983,9 @@ impl MatrixApp {
             .zip(self.navigation.selected_room.as_ref())
             .map(|(event, room)| format!("https://matrix.to/#/{room}/{event}"));
         let can_react = event_id.is_some() || self.preview;
-        move |mut menu, _, _| {
+        // Everyone's reactions, one row per person and emoji.
+        let reactions = self.reaction_rows(message);
+        move |mut menu, window, cx| {
             if can_react {
                 let (weak, id) = (weak.clone(), id.clone());
                 menu = menu.item(PopupMenuItem::new("Add Reaction…").on_click(
@@ -946,6 +994,53 @@ impl MatrixApp {
                             .update(cx, |this, cx| this.open_emoji(Some(id.clone()), window, cx));
                     },
                 ));
+            }
+            if !reactions.is_empty() {
+                let (weak, id, rows) = (weak.clone(), id.clone(), reactions.clone());
+                menu = menu.submenu("Reactions", window, cx, move |mut list, _, _| {
+                    list = list.max_w(px(280.)).max_h(px(360.)).scrollable(true);
+                    for (ix, row) in rows.iter().cloned().enumerate() {
+                        let ReactionRow { key, name, mine } = row;
+                        let toggle_key = key.clone();
+                        let row_id = SharedString::from(format!("menu-reaction-{id}-{ix}"));
+                        let mut item = PopupMenuItem::element(move |_, cx| {
+                            h_flex()
+                                .id(row_id.clone())
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(8.))
+                                .child(div().flex_none().w(px(22.)).child(key.clone()))
+                                .child(div().min_w_0().truncate().child(name.clone()))
+                                .when(mine, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Remove"),
+                                    )
+                                })
+                        });
+                        // Only your own reaction can be changed from here.
+                        if mine {
+                            let (weak, id, key) = (weak.clone(), id.clone(), toggle_key.clone());
+                            item = item.on_click(move |_, window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.timeline_action(
+                                        id.clone(),
+                                        TimelineAction::React {
+                                            message: id.clone(),
+                                            key: key.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            });
+                        }
+                        list = list.item(item);
+                    }
+                    list
+                });
             }
             if !in_thread && event_id.is_some() {
                 let (reply_view, reply_id) = (weak.clone(), id.clone());
@@ -1633,11 +1728,71 @@ pub(crate) fn accessible_message(message: &crate::backend::Message, own_user: &s
     label
 }
 
+/// One person's reaction in the context menu's Reactions list.
+#[derive(Clone)]
+struct ReactionRow {
+    key: String,
+    name: String,
+    mine: bool,
+}
+
+/// Names shown before the rest collapse into "N others".
+const REACTED_BY_NAMES: usize = 8;
+
+/// "Alex, Sam and you reacted with 👍". `unnamed` counts reactors without a
+/// known sender (older snapshots); they join the "others" tail.
+fn reacted_by_text(key: &str, others: &[String], you: bool, unnamed: usize) -> String {
+    let shown = others.len().min(REACTED_BY_NAMES);
+    let mut names: Vec<String> = others[..shown].to_vec();
+    let rest = others.len() - shown + unnamed;
+    if you {
+        names.push(if names.is_empty() { "You" } else { "you" }.into());
+    }
+    if rest > 0 {
+        names.push(match (rest, names.is_empty()) {
+            (1, true) => "1 person".into(),
+            (n, true) => format!("{n} people"),
+            (1, false) => "1 other".into(),
+            (n, false) => format!("{n} others"),
+        });
+    }
+    let list = match names.as_slice() {
+        [] => return format!("Reacted with {key}"),
+        [one] => one.clone(),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    };
+    format!("{list} reacted with {key}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         DeliveryState, MessageKind, accessible_message, delivery_opacity, membership_text,
+        reacted_by_text,
     };
+
+    #[test]
+    fn reaction_tooltips_name_who_reacted() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(reacted_by_text("👍", &[], true, 0), "You reacted with 👍");
+        assert_eq!(
+            reacted_by_text("👍", &names(&["Alex"]), false, 0),
+            "Alex reacted with 👍"
+        );
+        assert_eq!(
+            reacted_by_text("👍", &names(&["Alex", "Sam"]), true, 0),
+            "Alex, Sam and you reacted with 👍"
+        );
+        let many = names(&["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]);
+        assert_eq!(
+            reacted_by_text("🎉", &many, false, 0),
+            "A, B, C, D, E, F, G, H and 2 others reacted with 🎉"
+        );
+        assert_eq!(
+            reacted_by_text("👀", &[], false, 3),
+            "3 people reacted with 👀"
+        );
+    }
 
     #[test]
     fn unsent_messages_are_dimmed() {

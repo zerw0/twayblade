@@ -188,6 +188,9 @@ pub struct Reaction {
     pub key: String,
     pub count: usize,
     pub mine: bool,
+    /// Distinct Matrix user IDs, sorted for stable snapshots. Resolve names
+    /// from room members in the frontend; retain IDs when profiles are absent.
+    pub senders: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -554,6 +557,11 @@ fn reactions(content: &MsgLikeContent, own_user: &UserId) -> Vec<Reaction> {
             key: key.clone(),
             count: senders.len(),
             mine: senders.contains_key(own_user),
+            senders: {
+                let mut users: Vec<_> = senders.keys().map(ToString::to_string).collect();
+                users.sort_unstable();
+                users
+            },
         })
         .collect()
 }
@@ -1133,8 +1141,8 @@ mod tests {
     fn sdk_reactions_count_distinct_senders_and_own_reaction_and_thread_count() {
         let mut content = MsgLikeContent::redacted();
         for sender in [
-            user_id!("@alex:example.invalid"),
             user_id!("@me:example.invalid"),
+            user_id!("@alex:example.invalid"),
         ] {
             content.reactions.entry("👍".into()).or_default().insert(
                 sender.to_owned(),
@@ -1149,6 +1157,20 @@ mod tests {
             mapped.len() == 1 && mapped[0].key == "👍" && mapped[0].count == 2 && mapped[0].mine
         );
         assert!(!reactions(&content, user_id!("@else:example.invalid"))[0].mine);
+        assert_eq!(
+            mapped[0].senders,
+            ["@alex:example.invalid", "@me:example.invalid"]
+        );
+        content
+            .reactions
+            .get_mut("👍")
+            .unwrap()
+            .shift_remove(user_id!("@alex:example.invalid"));
+        let updated = reactions(&content, user_id!("@me:example.invalid"));
+        assert_eq!(updated[0].senders, ["@me:example.invalid"]);
+        assert_eq!(updated[0].count, updated[0].senders.len());
+        content.reactions.get_mut("👍").unwrap().clear();
+        assert!(reactions(&content, user_id!("@me:example.invalid")).is_empty());
         assert!(thread_reply_count(&content) == 0);
         content.thread_summary = Some(ThreadSummary {
             latest_event: TimelineDetails::Unavailable,

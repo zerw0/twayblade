@@ -326,11 +326,20 @@ pub(super) fn preview(home: bool, count: usize) -> Snapshot {
                     key: "👍".into(),
                     count: 3,
                     mine: true,
+                    senders: vec![
+                        "@alex:preview.invalid".into(),
+                        "@sam:preview.invalid".into(),
+                        "@you:preview.invalid".into(),
+                    ],
                 },
                 Reaction {
                     key: "🦀".into(),
                     count: 2,
                     mine: false,
+                    senders: vec![
+                        "@alex:preview.invalid".into(),
+                        "@sam:preview.invalid".into(),
+                    ],
                 },
             ];
             message.thread_replies = 4;
@@ -527,11 +536,13 @@ fn showcase_conversation(snapshot: &mut Snapshot) {
             key: "👍".into(),
             count: 3,
             mine: true,
+            senders: vec![person("Kai"), person("Mira"), snapshot.user_id.clone()],
         },
         Reaction {
             key: "🎉".into(),
             count: 2,
             mine: false,
+            senders: vec![person("Kai"), person("Mira")],
         },
     ];
     messages[2].reply = Some(ReplyTarget::Ready {
@@ -555,6 +566,7 @@ fn showcase_conversation(snapshot: &mut Snapshot) {
         key: "👀".into(),
         count: 2,
         mine: false,
+        senders: vec![person("Kai"), person("Mira")],
     }];
     messages[5].kind = MessageKind::Membership;
     messages[5].membership = Some(twayblade_core::conversation::Membership {
@@ -959,7 +971,13 @@ pub(super) fn group_signature(messages: &[Message], range: std::ops::Range<usize
         message.upload_percent.hash(&mut hasher);
         message.sender_avatar.is_some().hash(&mut hasher);
         for reaction in &message.reactions {
-            (&reaction.key, reaction.count, reaction.mine).hash(&mut hasher);
+            (
+                &reaction.key,
+                reaction.count,
+                reaction.mine,
+                &reaction.senders,
+            )
+                .hash(&mut hasher);
         }
         message.reply_to.hash(&mut hasher);
         match &message.reply {
@@ -985,6 +1003,22 @@ pub(super) fn group_signature(messages: &[Message], range: std::ops::Range<usize
 #[cfg(test)]
 mod rich_tests {
     use super::*;
+    #[test]
+    fn changed_reaction_senders_invalidate_the_group_even_when_count_is_unchanged() {
+        let mut message = Message {
+            reactions: vec![Reaction {
+                key: "👍".into(),
+                count: 1,
+                mine: false,
+                senders: vec!["@alex:example.invalid".into()],
+            }],
+            ..Default::default()
+        };
+        let before = group_signature(&[message.clone()], 0..1);
+        message.reactions[0].senders = vec!["@sam:example.invalid".into()];
+        assert_ne!(before, group_signature(&[message], 0..1));
+    }
+
     #[test]
     fn formatting_only_edits_invalidate_the_message_group_fingerprint() {
         use twayblade_core::rich_text::{RichNode, RichText, SpanKind};
