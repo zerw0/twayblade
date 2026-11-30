@@ -3416,15 +3416,25 @@ async fn activity_previews_and_mark_all_read() {
     let bob = accounts[1].clone();
     let alice_sync = sync(&alice);
     let bob_sync = sync(&bob);
+    // Encrypted, so reaction previews prove they read decrypted events (#154).
+    let encryption = InitialStateEvent::new(
+        Default::default(),
+        RoomEncryptionEventContent::with_recommended_defaults(),
+    );
     let mut request = create_room::v3::Request::new();
     request.name = Some("Activity room".into());
     request.invite = vec![bob.client.user_id().expect("test user").to_owned()];
+    request.initial_state =
+        vec![checked(Raw::new(&encryption), "serialize encryption state").cast()];
     let room = checked(alice.client.create_room(request).await, "room");
+    let alice_reactions = alice.reaction_previews();
+    let bob_reactions = bob.reaction_previews();
+    futures_util::pin_mut!(alice_reactions, bob_reactions);
     checked(bob.client.join_room_by_id(room.room_id()).await, "join");
     wait_for_room(&bob, room.room_id()).await;
     wait_for_room(&alice, room.room_id()).await;
     let body = format!("activity preview {}", Uuid::new_v4());
-    checked(
+    let sent = checked(
         room.send(RoomMessageEventContent::text_plain(format!(
             "{body}\nsecond line"
         )))
@@ -3478,9 +3488,47 @@ async fn activity_previews_and_mark_all_read() {
             .is_err(),
         "an unknown room is reported"
     );
+    // Bob reacts; both see it as the newest activity, with the message text.
+    {
+        use matrix_sdk::ruma::events::{reaction::ReactionEventContent, relation::Annotation};
+        let bob_room = bob.client.get_room(room.room_id()).expect("bob's room");
+        checked(
+            bob_room
+                .send(ReactionEventContent::new(Annotation::new(
+                    sent.response.event_id.clone(),
+                    "👍".into(),
+                )))
+                .await,
+            "react",
+        );
+        let expected = PreviewBody::Reaction {
+            key: "👍".into(),
+            target: Some(body.clone()),
+        };
+        for (stream, own, who) in [
+            (&mut alice_reactions, false, "Alice sees Bob's reaction"),
+            (&mut bob_reactions, true, "Bob sees his own reaction"),
+        ] {
+            let reaction = checked(
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    loop {
+                        let reaction = stream.next().await.expect("reaction stream");
+                        if reaction.room == id {
+                            break reaction;
+                        }
+                    }
+                })
+                .await,
+                who,
+            );
+            assert!(reaction.body == expected && reaction.own == own, "{who}");
+            assert!(reaction.sender == bob.user_id(), "{who}");
+            assert!(reaction.timestamp_ms >= preview.timestamp_ms, "{who}");
+        }
+    }
     alice_sync.abort();
     bob_sync.abort();
-    eprintln!("PASS: latest-message preview and mark all read");
+    eprintln!("PASS: latest-message preview, reaction preview and mark all read");
 }
 
 #[tokio::test]

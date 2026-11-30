@@ -250,6 +250,10 @@ fn main() {
                             let body = if text.is_empty() { twayblade_core::activity::PreviewBody::Image } else { twayblade_core::activity::PreviewBody::Text(text.into()) };
                             view.snapshot.activity_previews.insert(room.id.clone(), twayblade_core::activity::RoomPreview { room: room.id.clone(), sender: format!("@{}:example.org", sender.to_lowercase()), sender_name: sender.into(), own: false, body, timestamp_ms: now });
                         }
+                        // A reaction newer than the room's latest message (#154).
+                        if let Some(room) = view.snapshot.rooms.get(1) {
+                            view.snapshot.activity_previews.insert(room.id.clone(), twayblade_core::activity::RoomPreview { room: room.id.clone(), sender: "@you:preview.invalid".into(), sender_name: "You".into(), own: true, body: twayblade_core::activity::PreviewBody::Reaction { key: "👍".into(), target: Some("Pushed the release notes draft".into()) }, timestamp_ms: now });
+                        }
                     }
                     if args.iter().any(|arg| arg == "--preview-signed-out") {
                         view.snapshot.session_state = twayblade_core::auth::SessionState::HardLoggedOut;
