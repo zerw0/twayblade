@@ -5289,3 +5289,91 @@ fn clicking_a_mention_opens_the_profile(cx: &mut TestAppContext) {
         assert_eq!(profile.as_deref(), Some("@hd:voltized.de"));
     });
 }
+
+/// #51: Tab and ⇧Tab each visit every stop in the window and come back round,
+/// ⇧Tab moves from every stop (a control registered twice used to hold it on
+/// the message's action buttons), and the timeline contributes only its cursor
+/// message: another run's sender name is not on the way.
+#[gpui_kit::test]
+fn tab_and_shift_tab_cycle_the_window_without_traps(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt;
+    let (window, app) = preview_window(cx);
+    cx.update(|cx| cx.bind_keys(crate::shortcuts::bindings()));
+    cx.update_window(window, |_, window, cx| {
+        let press = |key: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            window.key_down(key, false, cx);
+            window.render_frame(cx);
+            window.focused(cx).expect("Tab keeps focus in the window")
+        };
+        window.render_frame(cx);
+        app.update(cx, |app, cx| app.focus.focus(window, cx));
+        window.render_frame(cx);
+
+        let first = press("tab", window, cx);
+        let mut stops = vec![first.clone()];
+        loop {
+            let next = press("tab", window, cx);
+            if next == first {
+                break;
+            }
+            assert!(
+                !stops.contains(&next),
+                "Tab cycled before returning to the start"
+            );
+            stops.push(next);
+            assert!(stops.len() < 60, "Tab never returned to the first stop");
+            assert_ne!(
+                window.try_find("sender-sample-0").and_then(|s| s.focused()),
+                Some(true),
+                "another run's sender name is a Tab stop"
+            );
+        }
+
+        let (cursor, composer) = {
+            let app = app.read(cx);
+            let cursor = app.message_cursor(false).expect("cursor").to_owned();
+            (
+                cursor,
+                gpui::Focusable::focus_handle(app.composer.read(cx), cx),
+            )
+        };
+        let row = app.update(cx, |app, cx| app.message_focus(false, &cursor, cx));
+        let reaction = app.update(cx, |app, cx| {
+            app.image_focus(&format!("reaction-action-{cursor}"), cx)
+        });
+        for handle in [&row, &reaction, &composer] {
+            assert!(
+                stops.contains(handle),
+                "a timeline or composer stop is missing"
+            );
+        }
+
+        // ⇧Tab from each stop, reached by Tab as a keyboard user would.
+        for (ix, stop) in stops.iter().enumerate() {
+            first.focus(window, cx);
+            window.render_frame(cx);
+            for _ in 0..ix {
+                press("tab", window, cx);
+            }
+            assert!(stop.is_focused(window));
+            let back = press("shift-tab", window, cx);
+            assert!(&back != stop, "⇧Tab stayed on stop {ix}");
+            assert!(
+                stops.contains(&back),
+                "⇧Tab left the Tab order from stop {ix}"
+            );
+        }
+
+        // A whole ⇧Tab round from the message field comes back to it.
+        composer.focus(window, cx);
+        window.render_frame(cx);
+        for steps in 0.. {
+            press("shift-tab", window, cx);
+            if composer.is_focused(window) {
+                break;
+            }
+            assert!(steps < 60, "⇧Tab never returned to the message field");
+        }
+    })
+    .expect("window Tab order");
+}
