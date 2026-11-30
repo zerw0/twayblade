@@ -20,7 +20,7 @@ pub(crate) enum AvatarState {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct AvatarCache(Rc<RefCell<HashMap<String, AvatarState>>>);
+pub(crate) struct AvatarCache(pub(crate) Rc<RefCell<HashMap<String, AvatarState>>>);
 
 impl MatrixApp {
     /// An avatar for `mxc`, falling back to coloured initials of `name`, seeded by
@@ -34,6 +34,9 @@ impl MatrixApp {
         radius: f32,
         cx: &Context<Self>,
     ) -> Div {
+        // Every avatar is a circle; callers' radii are ignored.
+        let _ = radius;
+        let radius = size / 2.;
         let fallback = || {
             crate::ui::avatar(
                 &theme::initials(name),
@@ -57,7 +60,9 @@ impl MatrixApp {
                     .size(px(size))
                     .rounded(px(radius))
                     .overflow_hidden()
-                    .child(img(image.clone()).size_full());
+                    // GPUI clips overflow to a rectangle; the image needs its
+                    // own radius to match the rounded initials fallback.
+                    .child(img(image.clone()).size_full().rounded(px(radius)));
             }
             Some(AvatarState::Loading | AvatarState::Failed) => return fallback(),
             None => {}

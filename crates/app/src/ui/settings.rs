@@ -24,27 +24,31 @@ pub(crate) enum Section {
     Appearance,
     Chat,
     Keyboard,
+    Devices,
     Security,
     Account,
 }
 impl Section {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::Notifications,
         Self::Appearance,
         Self::Chat,
         Self::Keyboard,
+        Self::Devices,
         Self::Security,
         Self::Account,
     ];
-    /// Sections with working settings. General remains hidden until it has controls.
-    pub const VISIBLE: [Self; 6] = [
+    /// Sections listed in the sidebar. Account is opened from the profile
+    /// header above the list instead.
+    pub const VISIBLE: [Self; 7] = [
+        Self::General,
         Self::Notifications,
         Self::Appearance,
         Self::Chat,
         Self::Keyboard,
+        Self::Devices,
         Self::Security,
-        Self::Account,
     ];
     fn icon(self) -> gpui_kit::assets::IconName {
         use gpui_kit::assets::IconName;
@@ -54,6 +58,7 @@ impl Section {
             Self::Appearance => IconName::Palette,
             Self::Chat => IconName::MessagesSquare,
             Self::Keyboard => IconName::Keyboard,
+            Self::Devices => IconName::MonitorSmartphone,
             Self::Security => IconName::ShieldCheck,
             Self::Account => IconName::UserRound,
         }
@@ -65,6 +70,7 @@ impl Section {
             Self::Appearance => "Appearance",
             Self::Chat => "Chat",
             Self::Keyboard => "Keyboard",
+            Self::Devices => "Devices",
             Self::Security => "Security",
             Self::Account => "Account",
         }
@@ -72,7 +78,10 @@ impl Section {
 }
 pub(crate) struct SettingsWindow {
     pub section: Section,
+    pub(crate) history_back: Vec<Section>,
+    pub(crate) history_forward: Vec<Section>,
     main: Entity<MatrixApp>,
+    focus: FocusHandle,
     _observe: Subscription,
 }
 impl MatrixApp {
@@ -88,7 +97,14 @@ impl MatrixApp {
                     active: self.notification_window_active,
                     focused_room: self.navigation.selected_room.clone(),
                 },
-                unread: self.snapshot.unread_total,
+                // The Dock badge counts every signed-in account.
+                unread: self.snapshot.unread_total.saturating_add(
+                    self.snapshot
+                        .accounts
+                        .iter()
+                        .filter(|account| !account.active)
+                        .fold(0u64, |sum, account| sum.saturating_add(account.unread)),
+                ),
             });
         }
     }
@@ -159,22 +175,25 @@ impl MatrixApp {
             )
             .when(permission == Permission::Denied, |view| {
                 view.child(
-                    Button::new("open-notification-system-settings")
-                        .small()
-                        .label("Open System Settings")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.job(
-                                window,
-                                cx,
-                                |backend| backend.open_notification_settings(),
-                                |this, result, _, cx| {
-                                    if let Err(error) = result {
-                                        this.settings_status = error.to_string();
-                                        cx.notify();
-                                    }
-                                },
-                            )
-                        })),
+                    h_flex().child(
+                        Button::new("open-notification-system-settings")
+                            .icon(IconName::ExternalLink)
+                            .small()
+                            .label("Open System Settings")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.job(
+                                    window,
+                                    cx,
+                                    |backend| backend.open_notification_settings(),
+                                    |this, result, _, cx| {
+                                        if let Err(error) = result {
+                                            this.settings_status = error.to_string();
+                                            cx.notify();
+                                        }
+                                    },
+                                )
+                            })),
+                    ),
                 )
             })
             .when(self.snapshot.notification_failed, |view| {
@@ -221,20 +240,22 @@ impl MatrixApp {
                 "New message"
             }))
             .child(
-                Button::new("sample-notification-open")
-                    .small()
-                    .label("Open conversation")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.activate_notification(
-                            twayblade_platform::notifications::Activation {
-                                account: this.snapshot.account_instance,
-                                room: "general".into(),
-                                thread: Some("$sample-0:preview.invalid".into()),
-                            },
-                            window,
-                            cx,
-                        );
-                    })),
+                h_flex().child(
+                    Button::new("sample-notification-open")
+                        .small()
+                        .label("Open conversation")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_notification(
+                                twayblade_platform::notifications::Activation {
+                                    account: this.snapshot.account_instance,
+                                    room: "general".into(),
+                                    thread: Some("$sample-0:preview.invalid".into()),
+                                },
+                                window,
+                                cx,
+                            );
+                        })),
+                ),
             )
             .into_any_element()
     }
@@ -473,20 +494,20 @@ impl MatrixApp {
             section
         };
         if let Some((handle, view)) = existing
-            && view
-                .update(cx, |root, cx| {
-                    root.section = section;
-                    cx.notify();
-                })
-                .is_ok()
             && handle
-                .update(cx, |_, window, _| window.activate_window())
+                .update(cx, |_, window, cx| {
+                    let _ = view.update(cx, |root, cx| {
+                        root.select_section(section, true, window, cx);
+                    });
+                    window.activate_window();
+                })
                 .is_ok()
         {
             return;
         }
         let result = gpui_kit::open_window(
             WindowOptions {
+                app_id: Some(crate::APP_ID.into()),
                 window_bounds: Some(WindowBounds::centered(size(px(880.), px(700.)), cx)),
                 window_min_size: Some(size(px(760.), px(540.))),
                 titlebar: Some(TitlebarOptions {
@@ -502,22 +523,16 @@ impl MatrixApp {
             |window, cx| {
                 let weak = main.downgrade();
                 window.on_window_should_close(cx, move |_window, cx| {
-                    weak.update(cx, |main, cx| {
-                        if main.security_key.is_some() {
-                            return false;
-                        }
-                        main.security_restore = false;
-                        main.security_device = None;
-                        main.security_input =
-                            cx.new(|cx| InputState::new(_window, cx).masked(true));
-                        main.settings = None;
-                        true
-                    })
-                    .unwrap_or(true)
+                    weak.update(cx, |main, cx| main.release_settings(_window, cx))
+                        .unwrap_or(true)
                 });
                 cx.new(|cx| {
                     let observe = cx.observe(&main, |_, _, cx| cx.notify());
-                    Self::settings_root(section, main.clone(), observe)
+                    let root = Self::settings_root(section, main.clone(), observe, cx);
+                    // Focus the window so ⌘W and section shortcuts reach it
+                    // before any control is clicked.
+                    root.focus.focus(window, cx);
+                    root
                 })
             },
         );
@@ -536,12 +551,29 @@ impl MatrixApp {
         section: Section,
         main: Entity<MatrixApp>,
         observe: Subscription,
+        cx: &mut Context<SettingsWindow>,
     ) -> SettingsWindow {
         SettingsWindow {
             section,
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
             main,
+            focus: cx.focus_handle(),
             _observe: observe,
         }
+    }
+    /// Forgets the Settings window unless a new recovery key is still shown,
+    /// which must be saved first. Returns whether the window may close.
+    fn release_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.security_key.is_some() {
+            return false;
+        }
+        self.security_restore = false;
+        self.security_device = None;
+        self.security_input = cx.new(|cx| InputState::new(window, cx).masked(true));
+        self.settings = None;
+        cx.notify();
+        true
     }
     pub(crate) fn reset_settings(
         &mut self,
@@ -551,6 +583,9 @@ impl MatrixApp {
     ) {
         if section == Section::Chat {
             self.preferences.chat = Default::default();
+            // Apply what the backend holds too, not just the saved choices.
+            self.set_timeline_preview_size(self.preferences.chat.preview_size);
+            self.apply_media_preferences(window, cx);
             self.chat_changed(window, cx);
             return;
         }
@@ -684,6 +719,7 @@ impl MatrixApp {
             let preview_dark = match scheme {
                 Scheme::Light => false,
                 Scheme::Dark => true,
+                scheme if scheme.dark_only() => true,
                 _ => dark,
             };
             let [background, sidebar, text] =
@@ -755,7 +791,7 @@ impl MatrixApp {
         let has_variants = !matches!(
             appearance.scheme,
             Scheme::System | Scheme::Light | Scheme::Dark | Scheme::Custom
-        );
+        ) && !appearance.scheme.dark_only();
         let variant = segmented(
             [
                 (
@@ -1208,6 +1244,31 @@ impl MatrixApp {
                         cx,
                     ),
                     form_row("Sidebar density", sidebar_density, cx),
+                    form_row(
+                        "Show back and forward buttons",
+                        switch::Switch::new("navigation-arrows")
+                            .accessibility_label("Show back and forward buttons in the title bar")
+                            .checked(appearance.navigation_arrows)
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                this.preferences.appearance.navigation_arrows = *checked;
+                                this.appearance_changed(window, cx);
+                            })),
+                        cx,
+                    ),
+                    form_row(
+                        "Show message previews",
+                        switch::Switch::new("room-previews")
+                            .accessibility_label("Show message previews in the sidebar")
+                            .checked(appearance.room_previews)
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                this.preferences.appearance.room_previews = *checked;
+                                // A new set of rooms to ask previews for.
+                                this.activity_previews_key.clear();
+                                this.appearance_changed(window, cx);
+                                this.sync_activity_previews();
+                            })),
+                        cx,
+                    ),
                 ],
                 cx,
             ))
@@ -1224,6 +1285,306 @@ impl MatrixApp {
         self.save_preferences(window, cx);
         cx.notify();
     }
+    /// Software updates: a notice-only check against public releases. Nothing is
+    /// downloaded or installed from here; the command shown is for the user's
+    /// package manager.
+    fn general_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        use twayblade_platform::updates::{Channel, Phase, UpdateError};
+        let prefs = self.preferences.updates;
+        let updater = &self.snapshot.updater;
+        let muted = cx.theme().muted_foreground;
+        let enabled = switch::Switch::new("updates-enabled")
+            .checked(prefs.enabled)
+            .accessibility_label("Check for updates")
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                let channel = this.preferences.updates.channel;
+                this.set_update_preferences(*checked, channel, window, cx);
+            }));
+        let channel = segmented(
+            [
+                ("updates-Stable", "Stable", prefs.channel == Channel::Stable),
+                (
+                    "updates-Prerelease",
+                    "Include pre-releases",
+                    prefs.channel == Channel::Prerelease,
+                ),
+            ],
+            cx,
+            |this, index, window, cx| {
+                let enabled = this.preferences.updates.enabled;
+                this.set_update_preferences(
+                    enabled,
+                    [Channel::Stable, Channel::Prerelease][index],
+                    window,
+                    cx,
+                );
+            },
+        );
+        let status: String = match &updater.phase {
+            Phase::Disabled => "Update checks are off.".into(),
+            Phase::Checking => "Checking for updates…".into(),
+            Phase::UpToDate => format!(
+                "Twayblade {} is up to date.{}",
+                env!("CARGO_PKG_VERSION"),
+                checked_ago(updater.checked_unix_seconds)
+            ),
+            Phase::Available => match &updater.available {
+                Some(a) => format!(
+                    "Version {}{} is available.",
+                    a.version,
+                    if a.prerelease { " (pre-release)" } else { "" }
+                ),
+                None => "An update is available.".into(),
+            },
+            Phase::Failed(UpdateError::InvalidCurrentVersion) => {
+                "This build has no valid version number, so updates can't be compared.".into()
+            }
+            Phase::Failed(_) => {
+                "Couldn't check for updates. Twayblade will try again later.".into()
+            }
+        };
+        let mut column = v_flex()
+            .gap(px(18.))
+            .child(group(
+                [
+                    form_row("Check for updates", enabled, cx),
+                    form_row("Release channel", channel, cx).opacity(if prefs.enabled {
+                        1.0
+                    } else {
+                        0.5
+                    }),
+                ],
+                cx,
+            ))
+            .child(
+                div()
+                    .id("update-status")
+                    .role(Role::Label)
+                    .aria_label(status.clone())
+                    .px(px(4.))
+                    .text_size(px(12.))
+                    .child(status),
+            );
+        if let Some(available) = updater
+            .available
+            .as_ref()
+            .filter(|_| updater.phase == Phase::Available)
+        {
+            // Release notes are untrusted text: shown as plain, bounded text,
+            // never interpreted, and no link inside them is followed.
+            let notes: String = available.changelog.chars().take(1500).collect();
+            let url = available.release_url.clone();
+            let command = available.upgrade_command.clone();
+            column = column
+                .when(!notes.trim().is_empty(), |v| {
+                    v.child(
+                        v_flex()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("What's new"),
+                            )
+                            .child(
+                                div()
+                                    .id("update-notes")
+                                    .max_h(px(220.))
+                                    .overflow_y_scroll()
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .p(px(12.))
+                                    .text_size(px(12.))
+                                    .child(notes),
+                            ),
+                    )
+                })
+                .child(match command {
+                    Some(command) => v_flex()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .px(px(4.))
+                                .text_size(px(12.))
+                                .text_color(muted)
+                                .child("Update with your package manager:"),
+                        )
+                        .child(
+                            // Selectable, with a Copy button: it is meant to be pasted.
+                            h_flex()
+                                .id("update-command")
+                                .test_support()
+                                .gap(px(8.))
+                                .items_center()
+                                .rounded(px(8.))
+                                .bg(cx.theme().secondary)
+                                .pl(px(10.))
+                                .pr(px(4.))
+                                .py(px(4.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family("monospace")
+                                        .text_size(px(12.))
+                                        .child(
+                                            gpui_kit::component::text::TextView::markdown(
+                                                "update-command-text",
+                                                crate::model::plain_text(&command),
+                                            )
+                                            .selectable(true),
+                                        ),
+                                )
+                                .child({
+                                    let copy = command.clone();
+                                    Button::new("update-command-copy")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Copy)
+                                        .label("Copy")
+                                        .accessibility_label("Copy the update command")
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy.clone(),
+                                            ))
+                                        })
+                                }),
+                        )
+                        .into_any_element(),
+                    None => match available.download.as_ref() {
+                        Some(_) => self.update_download_view(&available.version, cx),
+                        None => div()
+                            .px(px(4.))
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child("Download the new version from the release page.")
+                            .into_any_element(),
+                    }
+                    .into_any_element(),
+                })
+                .child(
+                    h_flex().child(
+                        Button::new("update-release-page")
+                            .icon(IconName::ExternalLink)
+                            .label("View Release on GitHub")
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    ),
+                );
+        }
+        column
+            .child(
+                div()
+                    .px(px(4.))
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child("Twayblade checks public release information. It downloads an update only when you ask and never installs one on its own."),
+            )
+            .into_any_element()
+    }
+
+    /// Download, then Open Installer, for a direct-download install (#56).
+    fn update_download_view(&self, version: &str, cx: &mut Context<Self>) -> AnyElement {
+        use crate::backend::UpdateDownload;
+        let muted = cx.theme().muted_foreground;
+        let note = |text: String| {
+            div()
+                .id("update-download-status")
+                .role(Role::Label)
+                .aria_label(text.clone())
+                .px(px(4.))
+                .text_size(px(12.))
+                .text_color(muted)
+                .child(text)
+        };
+        let in_call = self.live_call().is_some();
+        let download_button = |label: &'static str, cx: &mut Context<Self>| {
+            Button::new("update-download")
+                .primary()
+                .icon(gpui_kit::assets::IconName::Download)
+                .label(label)
+                .disabled(self.preview)
+                .on_click(cx.listener(|this, _, window, cx| this.download_update(window, cx)))
+        };
+        let state = &self.snapshot.update_download;
+        let (status, action): (String, Option<AnyElement>) = match state {
+            UpdateDownload::Downloading { received, total, .. } => {
+                let percent = received.saturating_mul(100) / (*total).max(1);
+                (format!("Downloading version {version}… {percent}%"), None)
+            }
+            UpdateDownload::Ready { version: ready, .. } if ready == version => (
+                if in_call {
+                    "Downloaded and checked. Leave the call to install it.".into()
+                } else {
+                    "Downloaded and checked against the release checksum. Quit Twayblade before you replace it.".into()
+                },
+                Some(
+                    Button::new("update-open")
+                        .primary()
+                        .icon(IconName::ExternalLink)
+                        .label("Open Installer")
+                        .disabled(in_call || self.preview)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_update(window, cx)))
+                        .into_any_element(),
+                ),
+            ),
+            UpdateDownload::Failed(error) => (
+                match error {
+                    twayblade_platform::updates::DownloadError::ChecksumMismatch
+                    | twayblade_platform::updates::DownloadError::Size => {
+                        "The download didn't match the release checksum and was deleted. Try again.".into()
+                    }
+                    twayblade_platform::updates::DownloadError::NoChecksum => {
+                        "This release has no checksum for the installer, so it can't be checked.".into()
+                    }
+                    twayblade_platform::updates::DownloadError::Disk => {
+                        "The update couldn't be saved to your Downloads folder.".into()
+                    }
+                    _ => "The download failed. Check your connection and try again.".into(),
+                },
+                Some(download_button("Try Again", cx).into_any_element()),
+            ),
+            _ => (
+                "Download the installer for this computer. Builds are not signed, so Twayblade checks it against the release checksum.".into(),
+                Some(download_button("Download Update", cx).into_any_element()),
+            ),
+        };
+        v_flex()
+            .gap(px(8.))
+            .child(note(status))
+            .when_some(
+                match state {
+                    UpdateDownload::Downloading {
+                        received, total, ..
+                    } => Some(*received as f32 / (*total).max(1) as f32),
+                    _ => None,
+                },
+                |column, fraction| {
+                    column.child(
+                        div()
+                            .id("update-download-progress")
+                            .test_support()
+                            .mx(px(4.))
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(cx.theme().secondary)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(cx.theme().primary)
+                                    .w(relative(fraction.clamp(0., 1.))),
+                            ),
+                    )
+                },
+            )
+            .when_some(action, |column, action| {
+                column.child(h_flex().child(action))
+            })
+            .into_any_element()
+    }
+
     fn chat_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let chat = &self.preferences.chat;
         let style = segmented(
@@ -1304,6 +1665,23 @@ impl MatrixApp {
                 this.preferences.chat.avatars = *checked;
                 this.chat_changed(window, cx);
             }));
+        let link_previews = switch::Switch::new("link-previews")
+            .checked(chat.link_previews)
+            .accessibility_label("Show link previews")
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.preferences.chat.link_previews = *checked;
+                this.chat_changed(window, cx);
+                this.request_link_previews(window, cx);
+            }));
+        let encrypted_previews = switch::Switch::new("link-previews-encrypted")
+            .checked(chat.link_previews && chat.link_previews_encrypted)
+            .disabled(!chat.link_previews)
+            .accessibility_label("Show link previews in encrypted rooms")
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.preferences.chat.link_previews_encrypted = *checked;
+                this.chat_changed(window, cx);
+                this.request_link_previews(window, cx);
+            }));
         v_flex()
             .gap(px(18.))
             .child(group(
@@ -1322,6 +1700,186 @@ impl MatrixApp {
                     .text_size(px(11.))
                     .text_color(cx.theme().muted_foreground)
                     .child("IRC never shows avatars. Changes apply to the open conversation immediately."),
+            )
+            .child(group(
+                [
+                    form_row("Show link previews", link_previews, cx),
+                    form_row("In encrypted rooms", encrypted_previews, cx),
+                ],
+                cx,
+            ))
+            .child(
+                div()
+                    .px(px(4.))
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Your homeserver fetches the page for a preview, so it sees the link. In encrypted rooms it would otherwise never see it."),
+            )
+            .child(self.media_settings(cx))
+            .into_any_element()
+    }
+    /// Hands the media choices (#174) to the backend: automatic download at
+    /// once, the cache limit on a worker since it writes to the store.
+    pub(crate) fn apply_media_preferences(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.preview {
+            return;
+        }
+        let Some(backend) = &self.backend else {
+            return;
+        };
+        let _ = backend.apply_auto_download(self.preferences.chat.auto_download);
+        let limit = self.preferences.chat.media_cache.bytes();
+        self.job(
+            window,
+            cx,
+            move |backend| {
+                let applied = backend.set_media_cache(limit);
+                (applied, backend.media_cache_size())
+            },
+            |this, (applied, size), _, cx| {
+                if let Err(error) = applied {
+                    this.settings_status = error.to_string();
+                }
+                this.media_cache_size = size;
+                cx.notify();
+            },
+        );
+    }
+    pub(crate) fn refresh_media_cache_size(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.preview {
+            return;
+        }
+        self.job(
+            window,
+            cx,
+            |backend| backend.media_cache_size(),
+            |this, size, _, cx| {
+                this.media_cache_size = size;
+                cx.notify();
+            },
+        );
+    }
+    fn clear_media_cache(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.preview || self.media_cache_busy {
+            return;
+        }
+        self.media_cache_busy = true;
+        self.job(
+            window,
+            cx,
+            |backend| (backend.clear_media_cache(), backend.media_cache_size()),
+            |this, (cleared, size), _, cx| {
+                this.media_cache_busy = false;
+                this.media_cache_size = size;
+                this.settings_status = match cleared {
+                    Ok(()) => "Cached media cleared.".into(),
+                    Err(error) => error.to_string(),
+                };
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+    /// Settings › Chat › Media (#174).
+    fn media_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::preferences::{AutoDownload, MediaCache};
+        let chat = &self.preferences.chat;
+        let auto = segmented(
+            [
+                (
+                    "auto-download-always",
+                    "Always",
+                    chat.auto_download == AutoDownload::Always,
+                ),
+                (
+                    "auto-download-unmetered",
+                    "Unmetered Only",
+                    chat.auto_download == AutoDownload::Unmetered,
+                ),
+                (
+                    "auto-download-never",
+                    "Never",
+                    chat.auto_download == AutoDownload::Never,
+                ),
+            ],
+            cx,
+            |this, index, window, cx| {
+                this.preferences.chat.auto_download = AutoDownload::ALL[index];
+                this.apply_media_preferences(window, cx);
+                this.chat_changed(window, cx);
+            },
+        );
+        let labels = ["Off", "250 MB", "500 MB", "1 GB", "2 GB", "5 GB"];
+        let ids = [
+            "media-cache-off",
+            "media-cache-250",
+            "media-cache-500",
+            "media-cache-1g",
+            "media-cache-2g",
+            "media-cache-5g",
+        ];
+        let cache = segmented(
+            std::array::from_fn::<_, 6, _>(|index| {
+                (
+                    ids[index],
+                    labels[index],
+                    chat.media_cache == MediaCache::ALL[index],
+                )
+            }),
+            cx,
+            |this, index, window, cx| {
+                this.preferences.chat.media_cache = MediaCache::ALL[index];
+                this.apply_media_preferences(window, cx);
+                this.chat_changed(window, cx);
+            },
+        );
+        let size = match self.media_cache_size {
+            _ if self.preview && crate::model::showcase() => human_size(412 * 1024 * 1024),
+            _ if self.preview => "Sample data".to_owned(),
+            Some(bytes) => human_size(bytes),
+            None => "Unknown".to_owned(),
+        };
+        let stored = h_flex()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(size),
+            )
+            .child(
+                Button::new("clear-media-cache")
+                    .small()
+                    .label(if self.media_cache_busy {
+                        "Clearing…"
+                    } else {
+                        "Clear Cache"
+                    })
+                    .disabled(self.preview || self.media_cache_busy || self.backend.is_none())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.clear_media_cache(window, cx)),
+                    ),
+            );
+        v_flex()
+            .gap(px(6.))
+            .child(group(
+                [
+                    form_row("Download images", auto, cx),
+                    form_row(KEEP_MEDIA_LABEL, cache, cx),
+                    form_row("Cached media", stored, cx),
+                ],
+                cx,
+            ))
+            .child(
+                div()
+                    .px(px(4.))
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "Metered connections include cellular data, personal hotspots and Low Data Mode. \
+                         Images you open always download. Cached media is encrypted with this account's \
+                         keys and removed after 30 days unused.",
+                    ),
             )
             .into_any_element()
     }
@@ -1404,16 +1962,20 @@ impl MatrixApp {
         let disabled =
             self.preview || self.busy || self.account_edit_busy || self.snapshot.user_id.is_empty();
         v_flex()
+            .items_start()
             .gap_3()
             .child(div().child(self.snapshot.user_id.clone()))
             .child(div().child("Display name"))
             .child(
-                Input::new(self.account_name.as_ref().unwrap())
-                    .aria_label("Display name")
-                    .disabled(disabled),
+                div().w_full().child(
+                    Input::new(self.account_name.as_ref().unwrap())
+                        .aria_label("Display name")
+                        .disabled(disabled),
+                ),
             )
             .child(
                 Button::new("save-account-name")
+                    .icon(gpui_kit::assets::IconName::Check)
                     .label("Save display name")
                     .disabled(disabled)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1428,12 +1990,14 @@ impl MatrixApp {
             .child(div().child("Avatar"))
             .child(
                 Button::new("change-account-avatar")
+                    .icon(gpui_kit::assets::IconName::Image)
                     .label("Choose avatar…")
                     .disabled(disabled)
                     .on_click(cx.listener(|this, _, window, cx| this.choose_avatar(window, cx))),
             )
             .child(
                 Button::new("remove-account-avatar")
+                    .icon(gpui_kit::assets::IconName::Trash)
                     .label("Remove avatar")
                     .disabled(disabled)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1442,6 +2006,7 @@ impl MatrixApp {
             )
             .child(
                 Button::new("account-sign-out")
+                    .icon(gpui_kit::assets::IconName::LogOut)
                     .label("Sign Out")
                     .disabled(disabled)
                     .on_click(cx.listener(|this, _, window, cx| this.logout(window, cx))),
@@ -1449,6 +2014,70 @@ impl MatrixApp {
             .into_any_element()
     }
 }
+impl SettingsWindow {
+    fn select_section(
+        &mut self,
+        section: Section,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.main.read(cx).security_key.is_some() || self.section == section {
+            return;
+        }
+        if record_history {
+            if self.history_back.last() != Some(&self.section) {
+                self.history_back.push(self.section);
+                if self.history_back.len() > 100 {
+                    self.history_back.remove(0);
+                }
+            }
+            self.history_forward.clear();
+        }
+        if matches!(self.section, Section::Security | Section::Devices)
+            && !matches!(section, Section::Security | Section::Devices)
+        {
+            self.main.update(cx, |main, cx| {
+                main.security_input = cx.new(|cx| InputState::new(window, cx).masked(true));
+                main.security_restore = false;
+                main.security_device = None;
+                main.security_reset_confirmation = false;
+                cx.notify();
+            });
+        }
+        if section == Section::Chat {
+            self.main
+                .update(cx, |main, cx| main.refresh_media_cache_size(window, cx));
+        }
+        self.section = section;
+        cx.notify();
+    }
+
+    fn navigate_section(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.main.read(cx).security_key.is_some() {
+            return;
+        }
+        loop {
+            let next = if back {
+                self.history_back.pop()
+            } else {
+                self.history_forward.pop()
+            };
+            let Some(next) = next else { return };
+            if next == self.section {
+                continue;
+            }
+            if back {
+                self.history_forward.push(self.section);
+            } else {
+                self.history_back.push(self.section);
+            }
+            self.select_section(next, false, window, cx);
+            return;
+        }
+    }
+}
+
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let section = self.section;
@@ -1497,20 +2126,7 @@ impl Render for SettingsWindow {
                                 .child(div().text_size(px(13.)).child(item.label())),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.main.read(cx).security_key.is_none() {
-                                if this.section == Section::Security && item != Section::Security {
-                                    this.main.update(cx, |main, cx| {
-                                        main.security_input =
-                                            cx.new(|cx| InputState::new(window, cx).masked(true));
-                                        main.security_restore = false;
-                                        main.security_device = None;
-                                        main.security_reset_confirmation = false;
-                                        cx.notify();
-                                    });
-                                }
-                                this.section = item;
-                                cx.notify();
-                            }
+                            this.select_section(item, true, window, cx);
                         }))
                 }));
         let (sidebar_bar, content_bar, panel) = self.main.update(cx, |main, cx| {
@@ -1534,12 +2150,13 @@ impl Render for SettingsWindow {
                 );
             let body = match section {
                 Section::Security => main.security_view(cx),
+                Section::Devices => main.devices_view(cx),
                 Section::Account => main.account_settings(window, cx),
                 Section::Appearance => main.appearance_settings(cx),
                 Section::Chat => main.chat_settings(cx),
                 Section::Keyboard => keyboard_settings(cx),
                 Section::Notifications => main.notification_settings(cx),
-                Section::General => div().into_any_element(),
+                Section::General => main.general_settings(cx),
             };
             let resettable = matches!(section, Section::Appearance | Section::Chat);
             let muted = cx.theme().muted_foreground;
@@ -1552,7 +2169,7 @@ impl Render for SettingsWindow {
                 .px(px(20.))
                 .py(px(16.))
                 .gap(px(14.))
-                .when(main.preview, |v| {
+                .when(main.preview && !crate::model::showcase(), |v| {
                     v.child(
                         div()
                             .text_size(px(11.))
@@ -1591,6 +2208,65 @@ impl Render for SettingsWindow {
                 );
             (sidebar_bar, content_bar, panel)
         });
+        let (own_name, own_id, own_avatar) = self.main.update(cx, |main, cx| {
+            let id = main.snapshot.user_id.clone();
+            let name = main.own_name.clone().unwrap_or_else(|| {
+                id.trim_start_matches('@')
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned()
+            });
+            let avatar = main.avatar_image(main.own_avatar.as_deref(), &id, &name, 40., 20., cx);
+            (name, id, avatar)
+        });
+        let muted_color = cx.theme().muted_foreground;
+        let profile_selected = section == Section::Account;
+        let profile = div().px(px(8.)).pb(px(8.)).child(
+            Button::new("settings-profile")
+                .ghost()
+                .w_full()
+                .h(px(56.))
+                .p_0()
+                .rounded(px(8.))
+                .selected(profile_selected)
+                .bg(gpui_kit::transparent_black())
+                .accessibility_label(if profile_selected {
+                    format!("Profile: {own_name}, selected")
+                } else {
+                    format!("Profile: {own_name}")
+                })
+                .child(
+                    h_flex()
+                        .size_full()
+                        .px(px(8.))
+                        .gap(px(10.))
+                        .rounded(px(8.))
+                        .when(profile_selected, |row| row.bg(cx.theme().secondary))
+                        .child(own_avatar)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(own_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(muted_color)
+                                        .child(own_id.clone()),
+                                ),
+                        ),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_section(Section::Account, true, window, cx);
+                })),
+        );
         let sidebar = v_flex()
             .w(px(200.))
             .flex_none()
@@ -1599,6 +2275,7 @@ impl Render for SettingsWindow {
             .border_r_1()
             .border_color(cx.theme().border)
             .child(sidebar_bar)
+            .child(profile)
             .child(rows);
         v_flex()
             .size_full()
@@ -1606,6 +2283,35 @@ impl Render for SettingsWindow {
             .text_color(cx.theme().foreground)
             .text_size(px(13.))
             .key_context("Twayblade")
+            .track_focus(&self.focus)
+            // ⌘W closes Settings like its close button: not while a new
+            // recovery key is shown, which must be saved first.
+            .on_action(
+                cx.listener(|this, _: &crate::app::CloseWindow, window, cx| {
+                    if this
+                        .main
+                        .update(cx, |main, cx| main.release_settings(window, cx))
+                    {
+                        window.remove_window();
+                    }
+                }),
+            )
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if let MouseButton::Navigate(direction) = event.button {
+                    this.navigate_section(direction == NavigationDirection::Back, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::app::NavigateBack, window, cx| {
+                    this.navigate_section(true, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::app::NavigateForward, window, cx| {
+                    this.navigate_section(false, window, cx)
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &crate::app::IncreaseScale, window, cx| {
                     this.main
@@ -1625,10 +2331,7 @@ impl Render for SettingsWindow {
             .on_action(cx.listener(|_, _: &OpenSettings, window, _| window.activate_window()))
             .on_action(cx.listener(
                 |this, _: &crate::shortcuts::ShowKeyboardShortcuts, window, cx| {
-                    if this.main.read(cx).security_key.is_none() {
-                        this.section = Section::Keyboard;
-                        cx.notify();
-                    }
+                    this.select_section(Section::Keyboard, true, window, cx);
                     window.activate_window();
                 },
             ))
@@ -1654,6 +2357,15 @@ fn scheme_label(scheme: Scheme) -> &'static str {
         Scheme::Nord => "Nord",
         Scheme::Gruvbox => "Gruvbox",
         Scheme::Solarized => "Solarized",
+        Scheme::Discord => "Discord",
+        Scheme::Dracula => "Dracula",
+        Scheme::TokyoNight => "Tokyo Night",
+        Scheme::OneDark => "One Dark",
+        Scheme::Monokai => "Monokai",
+        Scheme::Everforest => "Everforest",
+        Scheme::RosePine => "Rosé Pine",
+        Scheme::Kanagawa => "Kanagawa",
+        Scheme::Tomorrow => "Tomorrow",
         Scheme::HighContrast => "High Contrast",
         Scheme::Custom => "Custom",
     }
@@ -1672,6 +2384,30 @@ fn group(rows: impl IntoIterator<Item = Div>, cx: &App) -> Div {
         }));
     }
     group
+}
+
+#[cfg(target_os = "macos")]
+const KEEP_MEDIA_LABEL: &str = "Keep on this Mac";
+#[cfg(not(target_os = "macos"))]
+const KEEP_MEDIA_LABEL: &str = "Keep on this computer";
+
+/// Bytes as the Finder shows them (decimal units).
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1000 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1000.;
+    let mut unit = 0;
+    while value >= 1000. && unit + 1 < UNITS.len() {
+        value /= 1000.;
+        unit += 1;
+    }
+    if value < 10. {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
 }
 
 /// Label on the left, control on the right.
@@ -1963,4 +2699,31 @@ fn key_cap(key: String, cx: &App) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(cx.theme().foreground)
         .child(key)
+}
+
+/// " Checked 5 minutes ago." for the status line; empty when never checked.
+fn checked_ago(checked: Option<u64>) -> String {
+    let Some(checked) = checked else {
+        return String::new();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let secs = now.saturating_sub(checked);
+    match secs {
+        0..=89 => " Checked just now.".into(),
+        90..=5399 => format!(" Checked {} minutes ago.", (secs + 30) / 60),
+        _ => format!(" Checked {} hours ago.", (secs + 1800) / 3600),
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    #[test]
+    fn sizes_read_like_the_finder() {
+        assert_eq!(super::human_size(512), "512 bytes");
+        assert_eq!(super::human_size(1_500), "1.5 KB");
+        assert_eq!(super::human_size(123_000_000), "123 MB");
+        assert_eq!(super::human_size(2_000_000_000), "2.0 GB");
+    }
 }

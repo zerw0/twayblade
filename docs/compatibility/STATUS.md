@@ -1,22 +1,23 @@
 # Compatibility evidence
 
-Updated 2026-11-11. Records what has actually been run, per platform. Compile
+Updated 2026-11-15. Records what has actually been run, per platform. Compile
 checks, offline UI tests, isolated-server tests and live/physical acceptance are
 listed separately. Earlier Iced/SwiftUI evidence was removed with those frontends.
 
 | Check | macOS arm64 | Linux | Windows |
 | --- | --- | --- | --- |
-| fmt / Clippy (`-D warnings`) / unit tests | Pass locally (Rust 1.99; locked/all features; 97 tests) | Not run | Not run |
-| CI (`.github/workflows/check.yml`) | Never observed passing | Never observed passing | Never observed passing |
-| GPUI build and launch | Pass; ad-hoc `.app` launches | Not run | Not run |
+| fmt / Clippy (`-D warnings`) / unit tests | Pass locally (Rust 1.99; locked/all features; 143 app and 63 core tests) | Pass in CI (Ubuntu 24.04) | Pass in CI (Windows Server 2022) |
+| CI (`.github/workflows/check.yml`) | Observed passing on every pull request since 2026-11-14 (macOS 15); required on `main` since 2026-11-15 | Observed passing (Ubuntu 24.04), required | Observed passing (Windows Server 2022), required |
+| GPUI build and launch | Pass; ad-hoc `.app` launches | Compiles in CI; not launched | Compiles in CI; not launched |
 | Offline previews and Kit interaction tests | Pass; light/dark workspace, Home, profile, sign-in, details and 10k captures; Kit interaction/layout tests | Not run | Not run |
 | Isolated Synapse: encrypted send/receive, same-device store reopen | Pass | Not run | Not run |
 | Live password sign-in, room list, history | Operator reports GPUI sync/messaging working; homeserver not supplied | Not run | Not run |
+| Live homeserver, real Mac, diagnostics log (2026-11-15) | A window that stopped applying backend updates after a window state change was reproduced and diagnosed from `TWAYBLADE_LOG`; the fix (#75) is not yet confirmed on a longer run. Sleep and a network change alone did not break sync, which recovered immediately. | Not run | Not run |
 | Live GPUI send, relaunch restore (Keychain), logout | Operator reports send and Keychain restore; isolated cross-process lifecycle including logout/store deletion passes | Not run | Not run |
 | `.well-known` discovery against real servers | Pending | Not run | Not run |
 | OAuth/OIDC (Task 1) | SDK discovery/registration/PKCE, callback state, cancellation, atomic Keychain session/refresh; isolated MAS lifecycle passes | Not run | Not run |
 | OAuth offline UI (Task 1) | Kit control tests pass; sample waiting screen captured/reviewed light/dark in `captures/oauth-wait-{light,dark}.png` | Not run | Not run |
-| OAuth physical system browser / real homeserver (Task 1) | Operator check pending: browser opens, completes callback and relaunch restores on matrix.org or another OAuth server | Not run | Not run |
+| OAuth physical system browser / real homeserver (Task 1) | Owner confirmed on macOS 2026-11-15 (#31): OAuth/OIDC sign-in in the system browser works; cancellation, invalid callback and relaunch were not itemised separately | Not run | Not run |
 | Legacy SSO (Task 2) | Provider names/icons, shared loopback/state/cancel, SDK loginToken exchange; full local OIDC flow/restore/logout passes | Not run | Not run |
 | Legacy SSO offline UI (Task 2) | Provider controls and callback/icon-limit tests pass; reviewed `captures/sso-{light,dark}.png` samples | Not run | Not run |
 | Legacy SSO physical browser / real IdP (Task 2) | Operator check pending: provider button, system browser, callback completion on a real SSO server | Not run | Not run |
@@ -63,7 +64,7 @@ listed separately. Earlier Iced/SwiftUI evidence was removed with those frontend
 | Notification rules (Notifications Task 2) | SDK defaults/keywords/room modes and cross-client subscription; real unread/mute exclusion, SDK count fallback and sync-safe retries; stage fmt/strict Clippy/92 tests pass (final suite: 97) | Not run | Not run |
 | Rules offline UI (Notifications Task 2) | Settings/keywords/details/context-menu controls pass; reviewed release `captures/notification-{rules,room}-{light,dark}.png` samples | Not run | Not run |
 | Rules physical checks (Notifications Task 2) | Pending: Element rules comparison, real room details/menu, keyboard/VoiceOver | Not run | Not run |
-| Notification delivery (Notifications Task 3) | SDK NotificationClient decryption, bounded intake/responses, own/mute/focus suppression; locked fmt/strict Clippy/97 workspace tests pass | D-Bus source typechecked on macOS; Linux build/runtime not run | Toast adapter source; not compiled/run |
+| Notification delivery (Notifications Task 3) | SDK NotificationClient decryption, bounded intake/responses, own/mute/focus suppression; owner confirmed native notification delivery on macOS 2026-11-15 (#34); locked fmt/strict Clippy/97 workspace tests pass | D-Bus source typechecked on macOS; Linux build/runtime not run | Toast adapter source; not compiled/run |
 | Delivery offline UI (Notifications Task 3) | Device switches/persistence, private preview, stale-account guards and thread click pass; reviewed release `captures/notification-{delivery,private,device}-{light,dark}.png` samples | Not run | Not run |
 | Delivery physical checks (Notifications Task 3) | Pending: release .app permission grant/deny, System Settings, real room/thread click, sound, previews, Focus and Dock badge | Pending: daemon/actions, desktop badge support and permissions | Pending: installed app identity, toast activation and taskbar badge |
 | Notification activation after process exit (Notifications Task 3) | Pending release work; callbacks currently belong to the running account/process | Pending | Pending |

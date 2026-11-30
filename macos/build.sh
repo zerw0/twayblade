@@ -12,7 +12,7 @@ apple_env+=("DEVELOPER_DIR=$apple_developer_dir")
 run=false
 preview=false
 profile=debug
-build=(cargo build --locked -p twayblade)
+build=(python3 scripts/cargo-pruned build --locked -p twayblade)
 app_args=()
 for arg in "$@"; do
     case "$arg" in
@@ -29,10 +29,31 @@ if [[ "$profile" == release ]]; then build+=(--release); fi
 app="$repo_root/target/$profile/bundle/Twayblade.app"
 mkdir -p "$app/Contents/MacOS"
 cp "target/$profile/twayblade" "$app/Contents/MacOS/"
+# macOS 26 draws its current window controls (and other system chrome) only for
+# apps built against its SDK; the pinned Nix SDK is older and would get the
+# small legacy traffic lights. Record SDK 26.0 in the executable, keeping the
+# deployment target; the bundle is signed afterwards.
+"${apple_env[@]}" /usr/bin/vtool -set-build-version macos 14.0 26.0 -replace \
+    -output "$app/Contents/MacOS/twayblade" "$app/Contents/MacOS/twayblade"
 cp macos/Info.plist "$app/Contents/Info.plist"
+# The bundle shows the Cargo version; CFBundleShortVersionString takes only
+# the numeric part ("0.1.1-rc.1" -> "0.1.1").
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version%%[-+]*}" "$app/Contents/Info.plist"
+# Local builds keep the development identifier, so they never share
+# notification permission or preferences with an installed release. CI sets
+# TWAYBLADE_BUNDLE_ID=com.twayblade.desktop for the distributed bundle.
+if [[ -n "${TWAYBLADE_BUNDLE_ID:-}" ]]; then
+    if [[ ! "$TWAYBLADE_BUNDLE_ID" =~ ^[A-Za-z0-9.-]+$ ]]; then
+        printf 'TWAYBLADE_BUNDLE_ID is not a bundle identifier.\n' >&2
+        exit 1
+    fi
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $TWAYBLADE_BUNDLE_ID" "$app/Contents/Info.plist"
+fi
 # Remove the superseded helper from a previously built development bundle.
 rm -rf "$app/Contents/Helpers/Twayblade Call.app"
 mkdir -p "$app/Contents/Resources/licenses"
+cp assets/Twayblade.icns "$app/Contents/Resources/"
 cp crates/media/licenses/libwebrtc-a545de4.md "$app/Contents/Resources/licenses/"
 # A stable identity keeps Keychain approval across rebuilds; ad-hoc signing
 # ("-") changes the signature every build. Create one with

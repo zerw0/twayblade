@@ -26,8 +26,10 @@ use directory::{DirectoryState, PreviewState};
 pub(super) use media::MediaState;
 mod search;
 pub(super) use search::SearchState;
+mod background;
 mod notifications;
 mod presence;
+pub(crate) use calls::MissedCall;
 pub(super) use notifications::NotificationConfig;
 
 use twayblade_core::{DiscoveryError, auth::AuthError, profile::ProfileError, rooms::SyncStatus};
@@ -37,15 +39,25 @@ pub(super) use twayblade_core::{
 
 #[derive(Clone, Default)]
 pub(super) struct Snapshot {
+    pub(super) updater: twayblade_platform::updates::Snapshot,
+    /// The installer download offered for direct-download installs (#56).
+    pub(super) update_download: UpdateDownload,
     pub(super) editing: Option<Editing>,
     pub(super) edit_error: Option<String>,
     pub(super) edit_saving: bool,
     pub(super) call: Option<twayblade_core::calls::CallState>,
     pub(super) incoming_calls: Vec<twayblade_core::calls::IncomingCall>,
+    /// Rings that ended unanswered this session, newest first (#99).
+    pub(super) missed_calls: Vec<calls::MissedCall>,
+    /// Latest-message previews for the rooms the notifications popover lists.
+    pub(super) activity_previews:
+        std::collections::HashMap<String, twayblade_core::activity::RoomPreview>,
     pub(super) room_calls: std::collections::HashMap<String, twayblade_core::calls::ActiveCall>,
     pub(super) preview_size: previews::PreviewSize,
     pub(super) revision: u64,
     pub(super) account_instance: u128,
+    /// Every saved account, in the order added; `active` marks the open one.
+    pub(super) accounts: Vec<AccountEntry>,
     pub(super) session_state: SessionState,
     pub(super) security: twayblade_core::security::SecuritySnapshot,
     pub(super) notifications: twayblade_core::notifications::RulesSnapshot,
@@ -78,9 +90,50 @@ pub(super) struct Snapshot {
     pub(super) typing_others: usize,
     pub(super) reduce_motion: bool,
     pub(super) sync_status: String,
+    /// The homeserver can't be reached: shown as "no internet connection" while the
+    /// saved conversations stay readable.
+    pub(super) offline: bool,
+    /// No network interface can reach beyond the link (Wi-Fi off, cable out).
+    /// Seen within seconds, where sync takes until its long poll times out.
+    pub(super) no_network: bool,
     pub(super) timeline_status: String,
     /// Main timeline state behind `timeline_status`, for the view's layout.
     pub(super) timeline_phase: TimelineStatus,
+}
+
+/// One saved account in the switcher. No credentials or SDK handles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct AccountEntry {
+    pub(super) id: String,
+    pub(super) user_id: String,
+    pub(super) homeserver: String,
+    pub(super) active: bool,
+    /// The open client's `instance_id` once it has synced; notification
+    /// clicks name accounts by it. 0 until known.
+    pub(super) instance: u128,
+    /// Unread messages outside muted rooms, and mentions (#97).
+    pub(super) unread: u64,
+    pub(super) mentions: u64,
+}
+
+/// The saved accounts, keeping the counts already known for each.
+fn account_entries(active: Option<&str>, known: &[AccountEntry]) -> Vec<AccountEntry> {
+    auth::saved_accounts()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|saved| {
+            let previous = known.iter().find(|entry| entry.id == saved.id);
+            AccountEntry {
+                active: active == Some(saved.id.as_str()),
+                instance: previous.map_or(0, |entry| entry.instance),
+                unread: previous.map_or(0, |entry| entry.unread),
+                mentions: previous.map_or(0, |entry| entry.mentions),
+                id: saved.id,
+                user_id: saved.user_id,
+                homeserver: saved.homeserver,
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -95,7 +148,10 @@ pub(super) struct ThreadSnapshot {
 }
 
 pub(super) enum ThreadAction {
-    Send(String),
+    /// Text and the people picked from the mention list.
+    Send(String, Vec<twayblade_core::rich_text::Mention>),
+    /// One stacked attachment, sent as a reply in the thread.
+    Attach(twayblade_core::conversation::AttachmentDraft),
     Older,
     Timeline(TimelineAction),
 }
@@ -160,6 +216,14 @@ struct State {
     leave_request: u64,
     leave_plan: Option<(String, Arc<twayblade_core::space_actions::LeavePlan>)>,
     typing_intent: Option<watch::Sender<Option<(String, bool)>>>,
+    /// Rooms whose ring was declined or dismissed here, until it ends.
+    handled_rings: std::collections::HashSet<String>,
+    activity_task: Option<JoinHandle<()>>,
+    /// The latest reaction seen per room this session (#154); shown in
+    /// place of the latest message when newer.
+    latest_reactions: std::collections::HashMap<String, twayblade_core::activity::RoomPreview>,
+    /// Media kept on this device, in bytes (#174); `None` keeps it in memory.
+    media_cache_limit: Option<u64>,
 }
 
 impl State {
@@ -188,6 +252,11 @@ impl State {
         self.thread_conversation = None;
         self.conversation = None;
         self.typing_intent = None;
+        self.handled_rings.clear();
+        if let Some(task) = self.activity_task.take() {
+            task.abort();
+        }
+        self.latest_reactions.clear();
         self.epoch = self.epoch.wrapping_add(1);
         self.selection = self.selection.wrapping_add(1);
     }
@@ -212,9 +281,34 @@ impl BrowserLogin {
     }
 }
 
+impl Snapshot {
+    /// Account lifecycle resets retain only global application state.
+    fn clear_account(&mut self, preview_size: previews::PreviewSize) {
+        // The other saved accounts keep their counts across a switch.
+        let mut accounts = std::mem::take(&mut self.accounts);
+        for account in &mut accounts {
+            account.active = false;
+        }
+        *self = Self {
+            accounts,
+            updater: self.updater.clone(),
+            no_network: self.no_network,
+            update_download: self.update_download.clone(),
+            revision: self.revision,
+            reduce_motion: self.reduce_motion,
+            preview_size,
+            ..Default::default()
+        };
+    }
+}
+
 pub(super) struct Backend {
     _instance: Option<auth::InstanceLock>,
     motion_task: JoinHandle<()>,
+    update_task: JoinHandle<()>,
+    network_task: JoinHandle<()>,
+    metered_task: JoinHandle<()>,
+    update_config: watch::Sender<twayblade_platform::updates::Preferences>,
     runtime: Runtime,
     state: Arc<Mutex<State>>,
     updates: watch::Sender<Snapshot>,
@@ -222,6 +316,9 @@ pub(super) struct Backend {
     // Serialize lifecycle changes. GPUI invokes operations only on background workers.
     lifecycle: Mutex<()>,
     oauth: Mutex<Option<BrowserLogin>>,
+    update_download: Mutex<Option<JoinHandle<()>>>,
+    /// Saved accounts other than the open one, syncing in the background.
+    inactive: background::Inactive,
 }
 
 pub(super) fn render_viewer_image(
@@ -244,6 +341,34 @@ fn publish(sender: &watch::Sender<Snapshot>, update: impl FnOnce(&mut Snapshot))
     });
 }
 
+/// The direct-download installer, from the user's Download to Open Installer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum UpdateDownload {
+    #[default]
+    Idle,
+    Downloading {
+        version: String,
+        received: u64,
+        total: u64,
+    },
+    /// Size and SHA-256 matched the release.
+    Ready {
+        version: String,
+        path: std::path::PathBuf,
+    },
+    Failed(twayblade_platform::updates::DownloadError),
+}
+
+fn publish_updater(
+    sender: &watch::Sender<Snapshot>,
+    updater: twayblade_platform::updates::Snapshot,
+) {
+    let changed = sender.borrow().updater != updater;
+    if changed {
+        publish(sender, |snapshot| snapshot.updater = updater);
+    }
+}
+
 pub(super) enum SpaceAction {
     Directory(String),
     NextDirectory(String),
@@ -253,7 +378,12 @@ pub(super) enum SpaceAction {
     PlanLeave(String),
     Leave(String, std::collections::HashSet<String>),
     Create(twayblade_core::space_actions::CreateRoom),
+    CreateVoice(twayblade_core::space_actions::CreateRoom),
+    CreateSpace(twayblade_core::space_actions::CreateSpace),
+    CreateSubspace(twayblade_core::space_actions::CreateRoom),
     Dm(String),
+    InviteMember(String, String),
+    LeaveRoom(String),
 }
 pub(super) enum SpaceOutcome {
     Directory(twayblade_core::space_actions::DirectorySnapshot),
@@ -266,6 +396,7 @@ fn space_failure(error: twayblade_core::space_actions::SpaceError) -> ServiceErr
     use twayblade_core::space_actions::SpaceError::*;
     failure(match error {
         InvalidId => "Enter a valid Matrix room or user ID and a room name when creating a room.",
+        SpaceRequired => "Choose a space for this channel. Channels cannot be created in Home.",
         NotSpace => "This ID belongs to a room. Enter a space ID or alias.",
         Unavailable => "This space or invitation is no longer available. Refresh and try again.",
         Permission => "You do not have permission to add rooms to this space.",
@@ -282,6 +413,10 @@ fn space_failure(error: twayblade_core::space_actions::SpaceError) -> ServiceErr
         ParentLink { .. } => {
             "The room was created, but its space links could not be completed. Do not create it again."
         }
+        InviteDenied => "You do not have permission to invite people to this room.",
+        InviteFailed => {
+            "The invitation could not be sent. Check the Matrix ID and your connection."
+        }
     })
 }
 
@@ -291,7 +426,8 @@ pub(super) enum SecurityAction {
     SignOutBrowser(String),
     Recover(Zeroizing<String>),
     Reset,
-    Request(String),
+    /// Send a request to all of this account's other devices.
+    VerifySelf,
     VerifyUser(String),
     Accept,
     Confirm,
@@ -305,10 +441,36 @@ pub(super) enum SecurityOutcome {
 }
 
 pub(super) enum TimelineAction {
-    React { message: String, key: String },
-    Retry { message: String },
-    Cancel { message: String },
-    Read { event_id: String },
+    React {
+        message: String,
+        key: String,
+    },
+    /// Polls (#181): create one, vote, or end one this account started.
+    SendPoll(twayblade_core::conversation::PollDraft),
+    /// Stickers (#183).
+    SendSticker(twayblade_core::stickers::Sticker),
+    /// A recorded voice message (#184).
+    SendVoice {
+        ogg: Vec<u8>,
+        duration: std::time::Duration,
+        waveform: Vec<f32>,
+    },
+    Vote {
+        message: String,
+        answer: String,
+    },
+    EndPoll {
+        message: String,
+    },
+    Retry {
+        message: String,
+    },
+    Cancel {
+        message: String,
+    },
+    Read {
+        event_id: String,
+    },
 }
 
 pub(super) const LOADING_STATUS: &str = "Loading messages…";
@@ -340,8 +502,8 @@ fn auth_failure(error: AuthError) -> ServiceError {
         AuthError::Logout => {
             "Sign-out could not be completed. The session has been retained; retry when connected."
         }
-        AuthError::ExistingSession => {
-            "A saved session already exists. Restart to restore it before signing in again."
+        AuthError::DuplicateAccount => {
+            "You are already signed in to this account. Switch to it from the account menu."
         }
         AuthError::AlreadyRunning => "Twayblade is already running. Close the other window first.",
     })
@@ -369,6 +531,16 @@ fn profile_failure(error: ProfileError) -> ServiceError {
             "This profile could not be loaded. Check your connection and try again."
         }
     })
+}
+
+/// Offline from the first failed sync until it reconnects (the "Connecting" and
+/// "Syncing" steps in between are still offline from the user's side).
+fn next_offline(was_offline: bool, status: SyncStatus) -> bool {
+    match status {
+        SyncStatus::Offline => true,
+        SyncStatus::Connected | SyncStatus::Failed | SyncStatus::Stopped => false,
+        SyncStatus::Connecting | SyncStatus::Syncing => was_offline,
+    }
 }
 
 fn sync_status_text(status: SyncStatus) -> &'static str {
@@ -400,6 +572,9 @@ fn media_failure(error: twayblade_core::conversation::AttachmentError) -> Servic
 fn conversation_failure(error: ConversationError) -> ServiceError {
     failure(match error {
         ConversationError::EmptyMessage => "Write a message first.",
+        ConversationError::VoiceOnly => {
+            "Voice channels are for talking and do not accept messages."
+        }
         ConversationError::Formatting(_) => {
             "This message is too large to format. Shorten it and try again."
         }
@@ -410,17 +585,22 @@ fn conversation_failure(error: ConversationError) -> ServiceError {
         ConversationError::Retry => "The message could not be retried. Try again.",
         ConversationError::Cancel => "The failed message could not be cancelled. Try again.",
         ConversationError::Receipt => "The read marker could not be updated.",
+        ConversationError::InvalidPoll => {
+            "Add a question and at least two answers. Ended polls take no more votes."
+        }
     })
 }
 
 impl Backend {
     pub(super) fn new() -> Result<Arc<Self>, ServiceError> {
         let backend = Self::with_lock(Some(auth::lock_instance().map_err(auth_failure)?))?;
-        let size = crate::preferences::Preferences::path()
+        let preferences = crate::preferences::Preferences::path()
             .and_then(|p| crate::preferences::Preferences::load(&p).ok())
-            .map(|p| p.chat.preview_size)
             .unwrap_or_default();
-        backend.apply_preview_size(size)?;
+        backend.apply_preview_size(preferences.chat.preview_size)?;
+        // Unit/UI fixtures never contact the public release service.
+        #[cfg(not(test))]
+        backend.configure_updates(preferences.updates);
         Ok(backend)
     }
 
@@ -443,16 +623,189 @@ impl Backend {
                 }
             }
         });
+        let (update_config, receive) = watch::channel(twayblade_platform::updates::Preferences {
+            enabled: false,
+            ..Default::default()
+        });
+        let update_snapshots = updates.clone();
+        let update_task =
+            runtime.spawn(twayblade_platform::updates::run(receive, move |updater| {
+                publish_updater(&update_snapshots, updater);
+            }));
+        let network_snapshots = updates.clone();
+        let network_task = runtime.spawn(twayblade_platform::network::run(move |available| {
+            if network_snapshots.borrow().no_network == available {
+                publish(&network_snapshots, |view| view.no_network = !available);
+            }
+        }));
+        // Metered connections pause automatic image downloads (#174).
+        let state = Arc::new(Mutex::new(State::default()));
+        let metered_state = state.clone();
+        let metered_updates = updates.clone();
+        let metered_task =
+            runtime.spawn(twayblade_platform::network::run_metered(move |metered| {
+                let Ok(mut state) = metered_state.lock() else {
+                    return;
+                };
+                state.previews.metered = metered;
+                state.previews.invalidate_plan();
+                previews::schedule(
+                    &tokio::runtime::Handle::current(),
+                    &metered_state,
+                    &metered_updates,
+                    &mut state,
+                );
+            }));
         Ok(Arc::new(Self {
             _instance: instance,
+            network_task,
+            metered_task,
             motion_task,
+            update_task,
+            update_config,
             runtime,
             updates,
             notification_config: watch::channel(NotificationConfig::default()).0,
-            state: Arc::new(Mutex::new(State::default())),
+            state,
             lifecycle: Mutex::new(()),
             oauth: Mutex::new(None),
+            update_download: Mutex::new(None),
+            inactive: Default::default(),
         }))
+    }
+
+    /// Keeps up to `limit` bytes of media on this device (#174), or none.
+    pub(super) fn set_media_cache(&self, limit: Option<u64>) -> Result<(), ServiceError> {
+        let account = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| failure("Session is unavailable."))?;
+            state.media_cache_limit = limit;
+            state.account.clone()
+        };
+        if let Some(account) = account {
+            self.runtime
+                .block_on(account.set_media_cache_limit(limit))
+                .map_err(|_| failure("The media cache could not be changed."))?;
+        }
+        Ok(())
+    }
+
+    /// Bytes the media cache takes on disk, when known.
+    pub(super) fn media_cache_size(&self) -> Option<u64> {
+        let account = self.state.lock().ok()?.account.clone()?;
+        self.runtime
+            .block_on(account.media_cache_size())
+            .ok()
+            .flatten()
+    }
+
+    /// Removes all cached media of the open account.
+    pub(super) fn clear_media_cache(&self) -> Result<(), ServiceError> {
+        let account = self
+            .state
+            .lock()
+            .map_err(|_| failure("Session is unavailable."))?
+            .account
+            .clone()
+            .ok_or_else(|| failure("No account is open."))?;
+        self.runtime
+            .block_on(account.clear_media_cache())
+            .map_err(|_| failure("The media cache could not be cleared."))
+    }
+
+    /// Downloads the available release's installer for this machine and checks
+    /// it against the release's checksum; a new request replaces an older one.
+    pub(super) fn download_update(&self) -> Result<(), ServiceError> {
+        use twayblade_platform::updates::download;
+        let (version, target) = {
+            let snapshot = self.updates.borrow();
+            let available = snapshot
+                .updater
+                .available
+                .as_ref()
+                .ok_or_else(|| failure("No update is available."))?;
+            let target = available
+                .download
+                .clone()
+                .ok_or_else(|| failure("This release has no installer for this computer."))?;
+            (available.version.clone(), target)
+        };
+        let directory =
+            download::directory().ok_or_else(|| failure("No folder to save the update in."))?;
+        let mut task = self
+            .update_download
+            .lock()
+            .map_err(|_| failure("The update download is unavailable."))?;
+        if let Some(previous) = task.take() {
+            previous.abort();
+        }
+        let updates = self.updates.clone();
+        let total = target.size;
+        publish(&updates, |view| {
+            view.update_download = UpdateDownload::Downloading {
+                version: version.clone(),
+                received: 0,
+                total,
+            }
+        });
+        *task = Some(self.runtime.spawn(async move {
+            let mut shown = 0u64;
+            let result = download::fetch(&target, &directory, |received| {
+                // About once per percent.
+                if received.saturating_sub(shown) >= (total / 100).max(1) || received == total {
+                    shown = received;
+                    publish(&updates, |view| {
+                        if let UpdateDownload::Downloading { received: now, .. } =
+                            &mut view.update_download
+                        {
+                            *now = received;
+                        }
+                    });
+                }
+            })
+            .await;
+            publish(&updates, |view| {
+                view.update_download = match result {
+                    Ok(path) => UpdateDownload::Ready { version, path },
+                    Err(error) => UpdateDownload::Failed(error),
+                }
+            });
+        }));
+        Ok(())
+    }
+
+    /// Opens the verified installer. Not during a call: installing replaces the
+    /// app the call runs in.
+    pub(super) fn open_update(&self) -> Result<(), ServiceError> {
+        let (in_call, path) = {
+            let snapshot = self.updates.borrow();
+            let in_call = snapshot.call.as_ref().is_some_and(|call| {
+                !matches!(call.phase, twayblade_core::calls::CallPhase::Ended(_))
+            });
+            let path = match &snapshot.update_download {
+                UpdateDownload::Ready { path, .. } => Some(path.clone()),
+                _ => None,
+            };
+            (in_call, path)
+        };
+        if in_call {
+            return Err(failure("Leave the call before installing the update."));
+        }
+        let path = path.ok_or_else(|| failure("Download the update first."))?;
+        twayblade_platform::updates::download::open(&path)
+            .map_err(|_| failure("The installer could not be opened."))
+    }
+
+    pub(super) fn configure_updates(&self, preferences: twayblade_platform::updates::Preferences) {
+        self.update_config.send_if_modified(|current| {
+            if *current == preferences {
+                return false;
+            }
+            *current = preferences;
+            true
+        });
     }
 
     pub(super) fn discover(&self, homeserver: String) -> Result<LoginOptions, ServiceError> {
@@ -489,11 +842,14 @@ impl Backend {
         }
     }
 
+    /// `add` signs in another account next to the saved ones; otherwise a
+    /// signed-out session is resumed when there is one.
     pub(super) fn login(
         &self,
         homeserver: String,
         username: String,
         password: String,
+        add: bool,
     ) -> Result<(), ServiceError> {
         let _lifecycle = self
             .lifecycle
@@ -506,6 +862,7 @@ impl Backend {
             .map_err(|_| failure("Session is unavailable."))?
             .account
             .clone()
+            .filter(|_| !add)
             .filter(|account| *account.session_state().borrow() == SessionState::SoftLoggedOut);
         let account = self
             .runtime
@@ -525,6 +882,7 @@ impl Backend {
         homeserver: String,
         sso: bool,
         provider: Option<String>,
+        add: bool,
     ) -> Result<String, ServiceError> {
         let _lifecycle = self
             .lifecycle
@@ -536,6 +894,7 @@ impl Backend {
             .map_err(|_| failure("Session is unavailable."))?
             .account
             .clone()
+            .filter(|_| !add)
             .filter(|account| *account.session_state().borrow() == SessionState::SoftLoggedOut);
         let pending = self
             .runtime
@@ -618,12 +977,206 @@ impl Backend {
         state.stop();
         state.account = None;
         publish(&self.updates, |snapshot| {
-            let revision = snapshot.revision;
-            *snapshot = Snapshot::default();
-            snapshot.preview_size = state.previews.size;
-            snapshot.revision = revision;
+            snapshot.clear_account(state.previews.size);
         });
-        Ok(())
+        drop(state);
+        self.open_next_account()
+    }
+
+    /// Opens another saved account (from the account menu). Refused during a
+    /// call, which belongs to the open account.
+    pub(super) fn switch_account(&self, id: String) -> Result<(), ServiceError> {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .map_err(|_| failure("Session is unavailable."))?;
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| failure("Session is unavailable."))?;
+            if state
+                .account
+                .as_ref()
+                .is_some_and(|account| account.id() == id)
+            {
+                return Ok(());
+            }
+            let in_call = self.updates.borrow().call.as_ref().is_some_and(|call| {
+                !matches!(call.phase, twayblade_core::calls::CallPhase::Ended(_))
+            });
+            if in_call || state.call_task.is_some() {
+                return Err(failure("Leave the call before switching accounts."));
+            }
+        }
+        // Stop the open account first so its sync, notifications and calls end
+        // before the other store is opened.
+        let previous = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| failure("Session is unavailable."))?;
+            state.stop();
+            state.account.take()
+        };
+        twayblade_platform::notifications::clear_launch_activation();
+        // The background client becomes the open one; the previous one keeps
+        // syncing in its place.
+        let account = match self.take_inactive(&id) {
+            Some(account) => Ok(account),
+            None => self
+                .runtime
+                .block_on(auth::restore_account(&id))
+                .map_err(auth_failure),
+        };
+        if let Some(previous) = previous {
+            self.demote(previous);
+        }
+        match account {
+            Ok(account) => self.connect(account),
+            Err(error) => {
+                // Fall back to an account that opens, so the window is never
+                // left without one while others are saved.
+                let _ = self.open_next_account();
+                Err(error)
+            }
+        }
+    }
+
+    /// After a sign-out: open the first remaining saved account, if any.
+    fn open_next_account(&self) -> Result<(), ServiceError> {
+        let Some(next) = auth::saved_accounts()
+            .map_err(auth_failure)?
+            .into_iter()
+            .next()
+        else {
+            publish(&self.updates, |snapshot| snapshot.accounts.clear());
+            return Ok(());
+        };
+        let account = match self.take_inactive(&next.id) {
+            Some(account) => account,
+            None => self
+                .runtime
+                .block_on(auth::restore_account(&next.id))
+                .map_err(auth_failure)?,
+        };
+        self.connect(account)
+    }
+
+    /// Loads latest-message previews for the rooms the notifications popover
+    /// lists; a newer request replaces an unfinished one.
+    pub(super) fn request_previews(&self, rooms: Vec<String>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Some(account) = state.account.clone() else {
+            return;
+        };
+        let epoch = state.epoch;
+        if let Some(task) = state.activity_task.take() {
+            task.abort();
+        }
+        let shared = self.state.clone();
+        let updates = self.updates.clone();
+        state.activity_task = Some(self.runtime.spawn(async move {
+            let mut previews = account.room_previews(&rooms).await;
+            // The first request starts tracking rooms the SDK did not follow
+            // yet; their latest event is ready a moment later, so ask once more.
+            if previews.len() < rooms.len() {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                previews = account.room_previews(&rooms).await;
+            }
+            let Ok(state) = shared.lock() else {
+                return;
+            };
+            if state.epoch != epoch {
+                return;
+            }
+            let mut previews: std::collections::HashMap<_, _> = previews
+                .into_iter()
+                .map(|preview| (preview.room.clone(), preview))
+                .collect();
+            for room in &rooms {
+                if let Some(reaction) = state.latest_reactions.get(room) {
+                    overlay_reaction(&mut previews, reaction.clone());
+                }
+            }
+            if updates.borrow().activity_previews != previews {
+                publish(&updates, |view| view.activity_previews = previews);
+            }
+        }));
+    }
+
+    /// Keeps the latest reaction of each room and shows it in the room's
+    /// preview when it is newer than the latest message (#154).
+    fn observe_reactions(&self, state: &mut State, account: Account) {
+        let epoch = state.epoch;
+        let shared = self.state.clone();
+        let updates = self.updates.clone();
+        state.tasks.push(self.runtime.spawn(async move {
+            let reactions = account.reaction_previews();
+            futures_util::pin_mut!(reactions);
+            while let Some(reaction) = reactions.next().await {
+                let Ok(mut state) = shared.lock() else {
+                    return;
+                };
+                if state.epoch != epoch {
+                    return;
+                }
+                state
+                    .latest_reactions
+                    .insert(reaction.room.clone(), reaction.clone());
+                // Only rooms whose previews were asked for are updated here.
+                if !updates
+                    .borrow()
+                    .activity_previews
+                    .contains_key(&reaction.room)
+                {
+                    continue;
+                }
+                let mut previews = updates.borrow().activity_previews.clone();
+                overlay_reaction(&mut previews, reaction);
+                if updates.borrow().activity_previews != previews {
+                    publish(&updates, |view| view.activity_previews = previews);
+                }
+            }
+        }));
+    }
+
+    /// Marks the listed rooms read and clears the missed calls (the
+    /// popover's Mark All as Read).
+    pub(super) fn mark_all_read(&self, rooms: Vec<String>) -> Result<(), ServiceError> {
+        let account = self
+            .state
+            .lock()
+            .map_err(|_| failure("Session is unavailable."))?
+            .account
+            .clone()
+            .ok_or_else(|| failure("No saved session."))?;
+        let instance = account.instance_id();
+        let result = self.runtime.block_on(account.mark_rooms_read(&rooms));
+        publish(&self.updates, |view| {
+            if view.account_instance == instance {
+                view.missed_calls.clear();
+            }
+        });
+        result.map_err(|_| failure("Some conversations could not be marked as read. Try again."))
+    }
+
+    /// Forgets the missed calls of `room` (it was opened), or all of them.
+    pub(super) fn clear_missed_calls(&self, room: Option<&str>) {
+        let present = self
+            .updates
+            .borrow()
+            .missed_calls
+            .iter()
+            .any(|call| room.is_none_or(|room| call.room == room));
+        if present {
+            publish(&self.updates, |view| {
+                view.missed_calls
+                    .retain(|call| room.is_some_and(|room| call.room != room));
+            });
+        }
     }
 
     pub(super) fn security_action(
@@ -652,7 +1205,7 @@ impl Backend {
                 SignOutBrowser(device) => return security.device_management_url(device).await.map(SecurityOutcome::BrowserUrl),
                 Recover(key) => security.recover(key).await?,
                 Reset => return security.reset_recovery().await.map(SecurityOutcome::RecoveryKey),
-                Request(device) => security.request_verification(device).await?,
+                VerifySelf => security.request_self_verification().await?,
                 VerifyUser(user) => security.request_user_verification(user).await?,
                 Accept => security.accept_verification().await?,
                 Confirm => security.confirm_verification().await?,
@@ -685,6 +1238,12 @@ impl Backend {
     /// receiver is executor-agnostic and can be awaited on the UI thread.
     pub(super) fn subscribe(&self) -> watch::Receiver<Snapshot> {
         self.updates.subscribe()
+    }
+
+    /// The revision of the newest published snapshot, without cloning it. The
+    /// window compares it with what it has applied to notice a missed update.
+    pub(super) fn revision(&self) -> u64 {
+        self.updates.borrow().revision
     }
 
     pub(super) fn select_room(&self, room_id: String) -> Result<(), ServiceError> {
@@ -901,20 +1460,30 @@ impl Backend {
                 .thread_conversation
                 .clone()
                 .ok_or_else(|| failure("Thread is loading."))?;
-            if matches!(&action, ThreadAction::Send(_)) {
+            if matches!(&action, ThreadAction::Send(..)) {
                 state.history.reset_cursor(&room);
             }
             (conversation, state.epoch)
         };
+        // Through the thread's timeline, so the SDK adds the thread relation.
+        if let ThreadAction::Attach(draft) = action {
+            return self
+                .runtime
+                .block_on(conversation.send_attachment(draft))
+                .map(|_| false)
+                .map_err(media_failure);
+        }
         self.runtime
             .block_on(async move {
                 match action {
-                    ThreadAction::Send(body) => {
-                        conversation.send(body.clone()).await?;
+                    ThreadAction::Send(body, mentions) => {
+                        conversation.send(body.clone(), &mentions).await?;
                         self.record_sent(epoch, &room, body);
                         Ok(false)
                     }
                     ThreadAction::Older => conversation.older().await,
+                    // Sent above, outside the conversation error mapping.
+                    ThreadAction::Attach(_) => Ok(false),
                     ThreadAction::Timeline(action) => match action {
                         TimelineAction::Read { event_id } => {
                             conversation.mark_read(&event_id).await
@@ -924,11 +1493,51 @@ impl Backend {
                         }
                         TimelineAction::Retry { message } => conversation.retry(&message).await,
                         TimelineAction::Cancel { message } => conversation.cancel(&message).await,
+                        TimelineAction::SendPoll(draft) => conversation.send_poll(draft).await,
+                        TimelineAction::Vote { message, answer } => {
+                            conversation.vote_poll(&message, vec![answer]).await
+                        }
+                        TimelineAction::EndPoll { message } => {
+                            conversation.end_poll(&message).await
+                        }
+                        TimelineAction::SendSticker(sticker) => conversation
+                            .send_sticker(&sticker)
+                            .await
+                            .map_err(|_| twayblade_core::conversation::ConversationError::Queue),
+                        TimelineAction::SendVoice {
+                            ogg,
+                            duration,
+                            waveform,
+                        } => conversation
+                            .send_voice(ogg, duration, waveform)
+                            .await
+                            .map_err(|_| twayblade_core::conversation::ConversationError::Queue),
                     }
                     .map(|_| false),
                 }
             })
             .map_err(conversation_failure)
+    }
+
+    /// The first page of a subspace's rooms, for expanding it on the space
+    /// home. Independent of the open directory and its pagination.
+    pub(super) fn space_children(
+        &self,
+        expected: u128,
+        id: String,
+    ) -> Result<twayblade_core::space_actions::DirectorySnapshot, ServiceError> {
+        let account = self
+            .state
+            .lock()
+            .map_err(|_| failure("Session unavailable."))?
+            .account
+            .clone()
+            .filter(|a| a.instance_id() == expected)
+            .ok_or_else(|| failure("Account changed."))?;
+        self.runtime.block_on(async {
+            let directory = account.directory(&id).await.map_err(space_failure)?;
+            directory.next_page().await.map_err(space_failure)
+        })
     }
 
     pub(super) fn space_action(
@@ -1046,17 +1655,41 @@ impl Backend {
                         .map(|_| SpaceOutcome::Done)
                         .map_err(space_failure)
                 }
-                Create(draft) => match account.create_room(draft).await {
+                CreateSubspace(draft) => match account.create_subspace(draft).await {
+                    Ok(_) => Ok(SpaceOutcome::Done),
+                    Err(twayblade_core::space_actions::SpaceError::ParentLink { .. }) => Err(failure("The subspace was created, but linking it to its parent failed. Do not create it again; it remains available as a separate space.")),
+                    Err(error) => Err(space_failure(error)),
+                },
+                action @ (Create(_) | CreateVoice(_)) => match match action {
+                    Create(draft) => account.create_room(draft).await,
+                    CreateVoice(draft) => account.create_voice_channel(draft).await,
+                    _ => unreachable!(),
+                } {
                     Ok(id) => Ok(SpaceOutcome::Room(id)),
                     Err(twayblade_core::space_actions::SpaceError::ParentLink { room }) => {
                         Ok(SpaceOutcome::PartialRoom(room))
                     }
                     Err(e) => Err(space_failure(e)),
                 },
+                CreateSpace(draft) => account
+                    .create_space(draft)
+                    .await
+                    .map(SpaceOutcome::Room)
+                    .map_err(space_failure),
                 Dm(id) => account
                     .start_dm(&id)
                     .await
                     .map(SpaceOutcome::Room)
+                    .map_err(space_failure),
+                InviteMember(room, user) => account
+                    .invite_user(&room, &user)
+                    .await
+                    .map(|_| SpaceOutcome::Done)
+                    .map_err(space_failure),
+                LeaveRoom(room) => account
+                    .leave_room(&room)
+                    .await
+                    .map(|_| SpaceOutcome::Done)
                     .map_err(space_failure),
             };
             if self
@@ -1124,6 +1757,38 @@ impl Backend {
             .map_err(|_| failure("Favourite could not be changed. Try again."))
     }
 
+    pub(super) fn set_archived(&self, room: String, archived: bool) -> Result<(), ServiceError> {
+        let account = self
+            .state
+            .lock()
+            .map_err(|_| failure("Session is unavailable."))?
+            .account
+            .clone()
+            .ok_or_else(|| failure("Sign in first."))?;
+        self.runtime
+            .block_on(account.set_archived(&room, archived))
+            .map_err(|_| {
+                failure(if archived {
+                    "The conversation could not be archived. Try again."
+                } else {
+                    "The conversation could not be restored. Try again."
+                })
+            })
+    }
+
+    pub(super) fn set_unread(&self, room: String, unread: bool) -> Result<(), ServiceError> {
+        let account = self
+            .state
+            .lock()
+            .map_err(|_| failure("Session is unavailable."))?
+            .account
+            .clone()
+            .ok_or_else(|| failure("Sign in first."))?;
+        self.runtime
+            .block_on(account.set_unread(&room, unread))
+            .map_err(|_| failure("The unread marker could not be changed. Try again."))
+    }
+
     /// Square avatar PNG for `mxc` at `size` physical pixels. Bounded in core.
     pub(super) fn avatar(&self, mxc: String, size: u32) -> Result<Vec<u8>, ServiceError> {
         let account = self
@@ -1136,6 +1801,76 @@ impl Backend {
         self.runtime
             .block_on(account.avatar_thumbnail(mxc, size))
             .map_err(|_| failure("Avatar unavailable."))
+    }
+
+    pub(super) fn sticker_picture(&self, mxc: String, size: u32) -> Result<Vec<u8>, ServiceError> {
+        let account = self
+            .state
+            .lock()
+            .map_err(|_| failure("Session is unavailable."))?
+            .account
+            .clone()
+            .ok_or_else(|| failure("Sign in first."))?;
+        self.runtime
+            .block_on(account.sticker_thumbnail(mxc, size))
+            .map_err(|_| failure("Sticker unavailable."))
+    }
+
+    /// A voice message's audio as 48 kHz mono PCM (#184).
+    pub(super) fn voice_audio(
+        &self,
+        room_id: String,
+        expected_account: u128,
+        message: String,
+    ) -> Result<Vec<i16>, ServiceError> {
+        let conversation = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| failure("Session is unavailable."))?;
+            if state.account.as_ref().map(Account::instance_id) != Some(expected_account)
+                || self.updates.borrow().selected_room != room_id
+            {
+                return Err(failure("Conversation changed."));
+            }
+            state
+                .conversation
+                .clone()
+                .ok_or_else(|| failure("Conversation is still loading."))?
+        };
+        let ogg = self
+            .runtime
+            .block_on(conversation.voice_audio(&message))
+            .map_err(|_| failure("The voice message could not be downloaded."))?;
+        twayblade_media::voice::decode_ogg(&ogg)
+            .map_err(|_| failure("This voice message cannot be played."))
+    }
+
+    /// Sticker packs for the picker (#183), for the open room.
+    pub(super) fn sticker_packs(
+        &self,
+        room: Option<String>,
+    ) -> Result<Vec<twayblade_core::stickers::StickerPack>, ServiceError> {
+        let account = self
+            .state
+            .lock()
+            .map_err(|_| failure("Session is unavailable."))?
+            .account
+            .clone()
+            .ok_or_else(|| failure("Sign in first."))?;
+        Ok(self
+            .runtime
+            .block_on(account.sticker_packs(room.as_deref())))
+    }
+
+    /// A homeserver link preview. `None` when there is nothing to show or no
+    /// account; failures are not worth a message.
+    pub(super) fn link_preview(
+        &self,
+        url: String,
+    ) -> Option<twayblade_core::link_preview::LinkPreview> {
+        let account = self.state.lock().ok()?.account.clone()?;
+        self.runtime.block_on(account.link_preview(url)).ok()
     }
 
     pub(super) fn own_avatar_url(&self) -> Option<String> {
@@ -1368,7 +2103,14 @@ impl Backend {
             .map_err(media_failure)
     }
 
-    pub(super) fn send_text(&self, room_id: String, body: String) -> Result<(), ServiceError> {
+    /// Sends `body` to the open room, as a reply to `reply` when given.
+    pub(super) fn send_text(
+        &self,
+        room_id: String,
+        body: String,
+        reply: Option<String>,
+        mentions: Vec<twayblade_core::rich_text::Mention>,
+    ) -> Result<(), ServiceError> {
         let (conversation, epoch) = {
             let mut state = self
                 .state
@@ -1385,7 +2127,16 @@ impl Backend {
             (conversation, state.epoch)
         };
         self.runtime
-            .block_on(conversation.send(body.clone()))
+            .block_on(async {
+                match &reply {
+                    Some(event) => {
+                        conversation
+                            .send_reply(body.clone(), event, &mentions)
+                            .await
+                    }
+                    None => conversation.send(body.clone(), &mentions).await,
+                }
+            })
             .map_err(conversation_failure)?;
         self.record_sent(epoch, &room_id, body);
         Ok(())
@@ -1455,6 +2206,23 @@ impl Backend {
                     TimelineAction::Retry { message } => conversation.retry(&message).await,
                     TimelineAction::Cancel { message } => conversation.cancel(&message).await,
                     TimelineAction::Read { event_id } => conversation.mark_read(&event_id).await,
+                    TimelineAction::SendPoll(draft) => conversation.send_poll(draft).await,
+                    TimelineAction::Vote { message, answer } => {
+                        conversation.vote_poll(&message, vec![answer]).await
+                    }
+                    TimelineAction::EndPoll { message } => conversation.end_poll(&message).await,
+                    TimelineAction::SendSticker(sticker) => conversation
+                        .send_sticker(&sticker)
+                        .await
+                        .map_err(|_| twayblade_core::conversation::ConversationError::Queue),
+                    TimelineAction::SendVoice {
+                        ogg,
+                        duration,
+                        waveform,
+                    } => conversation
+                        .send_voice(ogg, duration, waveform)
+                        .await
+                        .map_err(|_| twayblade_core::conversation::ConversationError::Queue),
                 }
             })
             .map_err(conversation_failure)
@@ -1495,12 +2263,10 @@ impl Backend {
         state.account = None;
         twayblade_platform::notifications::clear_launch_activation();
         publish(&self.updates, |snapshot| {
-            let revision = snapshot.revision;
-            *snapshot = Snapshot::default();
-            snapshot.preview_size = state.previews.size;
-            snapshot.revision = revision;
+            snapshot.clear_account(state.previews.size);
         });
-        Ok(())
+        drop(state);
+        self.open_next_account()
     }
 
     pub(super) fn stop(&self) {
@@ -1533,7 +2299,14 @@ impl Backend {
                 .map_err(|_| failure("Notification settings could not be saved. Try again."))
         })
     }
+    /// Opens `account` and then the other saved accounts in the background.
     fn connect(&self, account: Account) -> Result<(), ServiceError> {
+        let result = self.connect_open(account);
+        self.sync_inactive();
+        result
+    }
+
+    fn connect_open(&self, account: Account) -> Result<(), ServiceError> {
         let _runtime = self.runtime.enter();
         let security = twayblade_core::security::Security::new(&account);
         let mut security_updates = security.subscribe();
@@ -1544,19 +2317,23 @@ impl Backend {
         state.stop();
         state.account = Some(account.clone());
         state.security = Some(security);
+        let limit = state.media_cache_limit;
+        let cached = account.clone();
+        state.tasks.push(self.runtime.spawn(async move {
+            if cached.set_media_cache_limit(limit).await.is_err() {
+                tracing::warn!(name: "media_cache_limit", applied = false);
+            }
+        }));
         let epoch = state.epoch;
         publish(&self.updates, |snapshot| {
-            let revision = snapshot.revision;
-            *snapshot = Snapshot {
-                revision,
-                user_id: account.user_id(),
-                preview_size: state.previews.size,
-                account_instance: account.instance_id(),
-                sync_status: "Connecting…".into(),
-                ..Default::default()
-            };
+            snapshot.clear_account(state.previews.size);
+            snapshot.user_id = account.user_id();
+            snapshot.account_instance = account.instance_id();
+            snapshot.accounts = account_entries(Some(&account.id()), &snapshot.accounts);
+            snapshot.sync_status = "Connecting…".into();
         });
         calls::observe(self, &mut state, account.clone());
+        self.observe_reactions(&mut state, account.clone());
         state.tasks.push(self.runtime.spawn(notifications::run(
             account.clone(),
             epoch,
@@ -1629,32 +2406,72 @@ impl Backend {
         let shared = self.state.clone();
         let updates = self.updates.clone();
         state.tasks.push(self.runtime.spawn(async move {
-            let stream = rooms_account.room_updates();
-            tokio::pin!(stream);
-            while let Some(snapshot) = stream.next().await {
-                let Ok(state) = shared.lock() else {
-                    return;
-                };
-                if state.epoch != epoch {
+            // The room stream ends when the SDK closes a channel or a sync
+            // stops for good. If that happens while this login is still the
+            // current, active one, a frozen list would keep saying "Connected":
+            // log why and start the stream again after a growing pause.
+            let mut failures = 0u32;
+            let mut offline = false;
+            loop {
+                let stream = rooms_account.room_updates();
+                tokio::pin!(stream);
+                // Logged only when the room count or status changes.
+                // status: 0 connecting, 1 syncing, 2 connected, 3 offline, 4 failed, 5 stopped.
+                let mut last: Option<(usize, u64)> = None;
+                while let Some(snapshot) = stream.next().await {
+                    let Ok(state) = shared.lock() else {
+                        return;
+                    };
+                    if state.epoch != epoch {
+                        return;
+                    }
+                    let text = sync_status_text(snapshot.status);
+                    offline = next_offline(offline, snapshot.status);
+                    let code = match snapshot.status {
+                        SyncStatus::Connecting => 0,
+                        SyncStatus::Syncing => 1,
+                        SyncStatus::Connected => 2,
+                        SyncStatus::Offline => 3,
+                        SyncStatus::Failed => 4,
+                        SyncStatus::Stopped => 5,
+                    };
+                    if last != Some((snapshot.rooms.len(), code)) {
+                        last = Some((snapshot.rooms.len(), code));
+                        tracing::debug!(name: "rooms_snapshot", rooms = snapshot.rooms.len(), status = code);
+                    }
+                    let counts = background::totals(&snapshot.rooms);
+                    let open = rooms_account.id();
+                    let instance = rooms_account.instance_id();
+                    publish(&updates, |view| {
+                        background::set_counts(&mut view.accounts, &open, instance, counts);
+                        view.sync_status = text.into();
+                        view.offline = offline;
+                        view.unread_total = snapshot
+                            .rooms
+                            .iter()
+                            .fold(0u64, |sum, room| sum.saturating_add(room.unread));
+                        view.rooms = snapshot.rooms;
+                        for room in &mut view.rooms {
+                            room.presence = room
+                                .partner
+                                .as_ref()
+                                .and_then(|id| view.presence.get(id))
+                                .cloned();
+                        }
+                        view.notifications = snapshot.notifications;
+                        view.invites = snapshot.invites;
+                    });
+                }
+                let current = shared.lock().is_ok_and(|state| state.epoch == epoch);
+                let active = *rooms_account.session_state().borrow()
+                    == twayblade_core::auth::SessionState::Active;
+                tracing::warn!(name: "room_stream_task_end", epoch_current = current, session_active = active, failures);
+                if !current || !active {
                     return;
                 }
-                publish(&updates, |view| {
-                    view.sync_status = sync_status_text(snapshot.status).into();
-                    view.unread_total = snapshot
-                        .rooms
-                        .iter()
-                        .fold(0u64, |sum, room| sum.saturating_add(room.unread));
-                    view.rooms = snapshot.rooms;
-                    for room in &mut view.rooms {
-                        room.presence = room
-                            .partner
-                            .as_ref()
-                            .and_then(|id| view.presence.get(id))
-                            .cloned();
-                    }
-                    view.notifications = snapshot.notifications;
-                    view.invites = snapshot.invites;
-                });
+                tokio::time::sleep(std::time::Duration::from_secs(1u64 << failures.min(5))).await;
+                failures = failures.saturating_add(1);
+                tracing::info!(name: "room_stream_restart", failures);
             }
         }));
         let shared = self.state.clone();
@@ -1683,6 +2500,9 @@ impl Backend {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.motion_task.abort();
+        self.update_task.abort();
+        self.network_task.abort();
+        self.metered_task.abort();
         let state = match self.state.lock() {
             Ok(mut state) => {
                 state.stop();
@@ -1693,6 +2513,12 @@ impl Drop for Backend {
         // The fields drop the runtime before anything else, so release the
         // account (and its SDK stores) now, while the runtime is still up.
         release_in_runtime(&self.runtime, state);
+        let inactive = self
+            .inactive
+            .try_lock()
+            .map(|mut accounts| std::mem::take(&mut *accounts))
+            .unwrap_or_default();
+        release_in_runtime(&self.runtime, inactive);
     }
 }
 
@@ -1705,8 +2531,126 @@ fn release_in_runtime<T>(runtime: &Runtime, value: T) {
     drop(value);
 }
 
+/// A reaction replaces a room's preview only when it is at least as new as
+/// what the preview shows; an older one never hides a newer message.
+fn overlay_reaction(
+    previews: &mut std::collections::HashMap<String, twayblade_core::activity::RoomPreview>,
+    reaction: twayblade_core::activity::RoomPreview,
+) {
+    let newer = previews
+        .get(&reaction.room)
+        .is_none_or(|shown| reaction.timestamp_ms >= shown.timestamp_ms);
+    if newer {
+        previews.insert(reaction.room.clone(), reaction);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reaction_shows_only_when_it_is_newer_than_the_preview() {
+        use twayblade_core::activity::{PreviewBody, RoomPreview};
+        let preview = |at, body| RoomPreview {
+            room: "!r".into(),
+            sender: "@sam:example.org".into(),
+            sender_name: "Sam".into(),
+            own: false,
+            body,
+            timestamp_ms: at,
+        };
+        let reaction = |at| {
+            preview(
+                at,
+                PreviewBody::Reaction {
+                    key: "👍".into(),
+                    target: None,
+                },
+            )
+        };
+        let mut previews = std::collections::HashMap::new();
+        previews.insert("!r".to_owned(), preview(10, PreviewBody::Text("hi".into())));
+        super::overlay_reaction(&mut previews, reaction(5));
+        assert_eq!(previews["!r"].body, PreviewBody::Text("hi".into()));
+        super::overlay_reaction(&mut previews, reaction(20));
+        assert!(matches!(previews["!r"].body, PreviewBody::Reaction { .. }));
+        // A room with no message preview yet takes the reaction.
+        let mut empty = std::collections::HashMap::new();
+        super::overlay_reaction(&mut empty, reaction(1));
+        assert!(empty.contains_key("!r"));
+    }
+
+    #[test]
+    fn offline_lasts_until_the_connection_is_back() {
+        use super::{SyncStatus::*, next_offline};
+        let mut offline = false;
+        let mut seen = Vec::new();
+        for status in [
+            Syncing, Connected, Offline, Connecting, Syncing, Connected, Offline, Stopped,
+        ] {
+            offline = next_offline(offline, status);
+            seen.push(offline);
+        }
+        assert_eq!(seen, [false, false, true, true, true, false, true, false]);
+        // A start failure isn't "no internet".
+        assert!(!next_offline(true, Failed));
+    }
+    #[test]
+    fn unchanged_updater_state_does_not_publish_or_advance_the_revision() {
+        let (sender, receiver) = tokio::sync::watch::channel(super::Snapshot::default());
+        super::publish_updater(&sender, Default::default());
+        assert_eq!(sender.borrow().revision, 0);
+        assert!(!receiver.has_changed().unwrap());
+        let checking = twayblade_platform::updates::Snapshot {
+            phase: twayblade_platform::updates::Phase::Checking,
+            ..Default::default()
+        };
+        super::publish_updater(&sender, checking.clone());
+        assert_eq!(sender.borrow().revision, 1);
+        super::publish_updater(&sender, checking);
+        assert_eq!(sender.borrow().revision, 1);
+    }
+    #[test]
+    fn account_reset_preserves_the_update_notice_but_clears_account_data() {
+        let updater = twayblade_platform::updates::Snapshot {
+            phase: twayblade_platform::updates::Phase::Available,
+            checked_unix_seconds: Some(123),
+            available: Some(twayblade_platform::updates::Available {
+                version: "2.0.0".into(),
+                prerelease: false,
+                changelog: "Fixture release changes".into(),
+                release_url: "https://github.com/zerw0/twayblade/releases/tag/v2.0.0".into(),
+                upgrade_command: Some("brew upgrade --cask twayblade".into()),
+                download: None,
+            }),
+            ..Default::default()
+        };
+        let mut snapshot = super::Snapshot {
+            updater: updater.clone(),
+            user_id: "@fixture:test".into(),
+            account_instance: 42,
+            revision: 17,
+            ..Default::default()
+        };
+        snapshot.clear_account(Default::default());
+        assert_eq!(snapshot.updater, updater);
+        assert!(snapshot.user_id.is_empty());
+        assert_eq!(snapshot.account_instance, 0);
+        assert_eq!(snapshot.revision, 17);
+    }
+    #[test]
+    fn update_config_is_global_and_stays_off_in_backend_fixtures() {
+        let backend = super::Backend::with_lock(None).unwrap();
+        backend.configure_updates(twayblade_platform::updates::Preferences {
+            enabled: false,
+            channel: twayblade_platform::updates::Channel::Prerelease,
+        });
+        assert!(!backend.update_config.borrow().enabled);
+        assert_eq!(
+            backend.update_config.borrow().channel,
+            twayblade_platform::updates::Channel::Prerelease
+        );
+        assert!(backend.state.lock().unwrap().account.is_none());
+    }
     use super::*;
 
     #[test]
@@ -1716,7 +2660,7 @@ mod tests {
         assert!(client.select_room("!room:example.org".into()).is_err());
         assert!(
             client
-                .send_text("!room:example.org".into(), "test".into())
+                .send_text("!room:example.org".into(), "test".into(), None, Vec::new())
                 .is_err()
         );
         assert!(client.profile("@someone:example.org".into(), None).is_err());

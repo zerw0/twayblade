@@ -18,9 +18,11 @@ pub use previews::{PreviewSize, TimelinePreview};
 mod editing;
 pub use editing::EditError;
 mod attachments;
+mod polls;
 mod unread;
 mod viewer;
 pub use attachments::{AttachmentDraft, AttachmentError, sanitize_filename};
+pub use polls::{MAX_ANSWERS, MIN_ANSWERS, Poll, PollAnswer, PollDraft};
 pub use viewer::{ImageError, ViewerImage, decode_viewer_image};
 pub(crate) use viewer::{decode_gallery_thumbnail, decode_viewer_bytes};
 
@@ -35,6 +37,65 @@ pub enum MessageKind {
     File,
     Undecryptable,
     Redacted,
+    /// Someone joined, left, was invited, … (`MessageRow::membership`).
+    Membership,
+    /// A poll (`MessageRow::poll`).
+    Poll,
+    /// An `m.sticker`; its picture loads like an image preview.
+    Sticker,
+    /// A voice message (`MessageRow::voice`).
+    Voice,
+}
+
+/// A membership change in the timeline; the frontend words it (#104).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MembershipKind {
+    Joined,
+    Left,
+    Invited,
+    InvitationAccepted,
+    InvitationRejected,
+    InvitationRevoked,
+    Kicked,
+    Banned,
+    KickedAndBanned,
+    Unbanned,
+    Knocked,
+    KnockAccepted,
+    KnockRetracted,
+    KnockDenied,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Membership {
+    pub kind: MembershipKind,
+    /// The member it happened to; the row's sender is who did it.
+    pub target: String,
+    pub target_name: String,
+}
+
+/// The SDK's change, or None for no-ops and unknown changes, which stay hidden.
+pub(crate) fn membership_kind(
+    change: matrix_sdk_ui::timeline::MembershipChange,
+) -> Option<MembershipKind> {
+    use matrix_sdk_ui::timeline::MembershipChange as Change;
+    Some(match change {
+        Change::Joined => MembershipKind::Joined,
+        Change::Left => MembershipKind::Left,
+        Change::Invited => MembershipKind::Invited,
+        Change::InvitationAccepted => MembershipKind::InvitationAccepted,
+        Change::InvitationRejected => MembershipKind::InvitationRejected,
+        Change::InvitationRevoked => MembershipKind::InvitationRevoked,
+        Change::Kicked => MembershipKind::Kicked,
+        Change::Banned => MembershipKind::Banned,
+        Change::KickedAndBanned => MembershipKind::KickedAndBanned,
+        Change::Unbanned => MembershipKind::Unbanned,
+        Change::Knocked => MembershipKind::Knocked,
+        Change::KnockAccepted => MembershipKind::KnockAccepted,
+        Change::KnockRetracted => MembershipKind::KnockRetracted,
+        Change::KnockDenied => MembershipKind::KnockDenied,
+        Change::None | Change::Error | Change::NotImplemented => return None,
+    })
 }
 
 #[derive(Clone, Default)]
@@ -54,6 +115,8 @@ pub struct MessageRow {
     pub editable: bool,
     pub delivery: DeliveryState,
     pub reply: Option<ReplyTarget>,
+    /// Event ID of the message this one replies to, for jumping to it.
+    pub reply_to: Option<String>,
     pub reactions: Vec<Reaction>,
     pub thread_replies: u32,
     pub thread_unread: u64,
@@ -63,6 +126,45 @@ pub struct MessageRow {
     pub can_retry: bool,
     pub event_id: Option<String>,
     pub new_messages: bool,
+    /// Set for `MessageKind::Membership`.
+    pub membership: Option<Membership>,
+    /// Set for `MessageKind::Poll`.
+    pub poll: Option<Poll>,
+    /// Set for `MessageKind::Voice`.
+    pub voice: Option<Voice>,
+}
+
+/// A voice message's length and loudness outline (MSC3245).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Voice {
+    pub duration_ms: u64,
+    /// 0–1 per point, oldest first; empty when the sender sent none.
+    pub waveform: Vec<f32>,
+}
+
+/// Voice details of an `m.audio` message marked as a voice message.
+fn voice_of(message: &MessageType) -> Option<Voice> {
+    let MessageType::Audio(audio) = message else {
+        return None;
+    };
+    audio.voice.as_ref()?;
+    let details = audio.audio.as_ref();
+    let duration_ms = details
+        .map(|d| d.duration)
+        .or_else(|| audio.info.as_ref().and_then(|i| i.duration))
+        .map_or(0, |d| d.as_millis() as u64);
+    let waveform = details
+        .map(|d| {
+            d.waveform
+                .iter()
+                .map(|amplitude| (u64::from(amplitude.get()) as f32 / 1024.).min(1.))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Voice {
+        duration_ms,
+        waveform,
+    })
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -86,11 +188,16 @@ pub struct Reaction {
     pub key: String,
     pub count: usize,
     pub mine: bool,
+    /// Distinct Matrix user IDs, sorted for stable snapshots. Resolve names
+    /// from room members in the frontend; retain IDs when profiles are absent.
+    pub senders: Vec<String>,
 }
 
 #[derive(Clone, Default)]
 pub struct Attachment {
     pub preview_png: Option<Arc<Vec<u8>>>,
+    /// Not downloaded because automatic download is off here (#174).
+    pub download_needed: bool,
     pub filename: String,
     pub size: Option<u64>,
 }
@@ -119,6 +226,8 @@ pub enum TimelineStatus {
 pub enum ConversationError {
     #[error("empty_message")]
     EmptyMessage,
+    #[error("voice_channel_has_no_messages")]
+    VoiceOnly,
     #[error("queue_failed")]
     Queue,
     #[error(transparent)]
@@ -135,6 +244,8 @@ pub enum ConversationError {
     Cancel,
     #[error("receipt_failed")]
     Receipt,
+    #[error("invalid_poll")]
+    InvalidPoll,
 }
 
 #[derive(Clone)]
@@ -142,6 +253,8 @@ pub struct Conversation {
     timeline: Arc<Timeline>,
     read_updates: Option<tokio::sync::broadcast::Sender<(String, Option<String>)>>,
     root: Option<String>,
+    /// The account's media cache switch (#174).
+    media_cache: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -161,12 +274,69 @@ pub struct ConversationSnapshot {
 }
 
 impl Conversation {
-    pub async fn send(&self, body: String) -> Result<(), ConversationError> {
+    /// Sends `body`; picked `mentions` still in the text become links and
+    /// `m.mentions`.
+    pub async fn send(
+        &self,
+        body: String,
+        mentions: &[crate::rich_text::Mention],
+    ) -> Result<(), ConversationError> {
+        self.ensure_text_channel()?;
         if body.trim().is_empty() {
             return Err(ConversationError::EmptyMessage);
         }
         self.timeline
-            .send(crate::rich_text::compose(body)?.into())
+            .send(crate::rich_text::compose_with_mentions(body, mentions)?.into())
+            .await
+            .map(|_| ())
+            .map_err(|_| ConversationError::Queue)
+    }
+
+    /// Queues any message-like content on this timeline.
+    pub(crate) async fn send_content(
+        &self,
+        content: matrix_sdk::ruma::events::AnyMessageLikeEventContent,
+    ) -> Result<(), ConversationError> {
+        self.timeline
+            .send(content)
+            .await
+            .map(|_| ())
+            .map_err(|_| ConversationError::Queue)
+    }
+
+    pub(crate) fn ensure_text_channel(&self) -> Result<(), ConversationError> {
+        if crate::channels::ChannelKind::of(self.timeline.room())
+            == crate::channels::ChannelKind::Voice
+        {
+            Err(ConversationError::VoiceOnly)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Sends `body` as a reply quoting `in_reply_to`. The SDK adds the reply
+    /// relation, the quoted sender's mention and, in a thread, the thread.
+    pub async fn send_reply(
+        &self,
+        body: String,
+        in_reply_to: &str,
+        mentions: &[crate::rich_text::Mention],
+    ) -> Result<(), ConversationError> {
+        self.ensure_text_channel()?;
+        if body.trim().is_empty() {
+            return Err(ConversationError::EmptyMessage);
+        }
+        let event = matrix_sdk::ruma::OwnedEventId::try_from(in_reply_to)
+            .map_err(|_| ConversationError::Queue)?;
+        let composed = crate::rich_text::compose_with_mentions(body, mentions)?;
+        let mut content =
+            matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation::new(
+                composed.msgtype,
+            );
+        // The SDK adds the quoted sender to these.
+        content.mentions = composed.mentions;
+        self.timeline
+            .send_reply(content, event)
             .await
             .map(|_| ())
             .map_err(|_| ConversationError::Queue)
@@ -226,6 +396,7 @@ impl Conversation {
     }
 
     pub async fn toggle_reaction(&self, id: &str, key: &str) -> Result<(), ConversationError> {
+        self.ensure_text_channel()?;
         let items = self.timeline.items().await;
         let event = items
             .iter()
@@ -261,6 +432,7 @@ impl Conversation {
     }
 
     pub async fn retry(&self, id: &str) -> Result<(), ConversationError> {
+        self.ensure_text_channel()?;
         self.failed_handle(id)
             .await?
             .unwedge()
@@ -309,6 +481,7 @@ fn plain_excerpt(body: &str) -> String {
 fn attachment(filename: &str, size: Option<matrix_sdk::ruma::UInt>) -> Option<Attachment> {
     Some(Attachment {
         preview_png: None,
+        download_needed: false,
         filename: filename.to_owned(),
         size: size.map(u64::from),
     })
@@ -318,9 +491,10 @@ fn message_content(msgtype: &MessageType) -> (MessageKind, String, Option<Attach
     match msgtype {
         MessageType::Emote(message) => (MessageKind::Emote, message.body.clone(), None),
         MessageType::Notice(message) => (MessageKind::Notice, message.body.clone(), None),
+        // An image's body is its caption, when it has one besides the filename.
         MessageType::Image(message) => (
             MessageKind::Image,
-            String::new(),
+            message.caption().unwrap_or_default().to_owned(),
             attachment(
                 message.filename(),
                 message.info.as_ref().and_then(|i| i.size),
@@ -383,6 +557,11 @@ fn reactions(content: &MsgLikeContent, own_user: &UserId) -> Vec<Reaction> {
             key: key.clone(),
             count: senders.len(),
             mine: senders.contains_key(own_user),
+            senders: {
+                let mut users: Vec<_> = senders.keys().map(ToString::to_string).collect();
+                users.sort_unstable();
+                users
+            },
         })
         .collect()
 }
@@ -416,12 +595,49 @@ fn rows<'a>(
             }
             let event = item.as_event()?;
             let content = event.content();
+            let mut membership = None;
+            let mut poll = None;
+            let voice = content
+                .as_message()
+                .and_then(|message| voice_of(message.msgtype()));
             let (kind, body, attachment) = if let Some(message) = content.as_message() {
-                message_content(message.msgtype())
+                let (kind, body, attachment) = message_content(message.msgtype());
+                if voice.is_some() {
+                    (MessageKind::Voice, body, attachment)
+                } else {
+                    (kind, body, attachment)
+                }
             } else if content.is_unable_to_decrypt() {
                 (MessageKind::Undecryptable, String::new(), None)
             } else if content.is_redacted() {
                 (MessageKind::Redacted, String::new(), None)
+            } else if let TimelineItemContent::MembershipChange(change) = content {
+                let kind = change.change().and_then(membership_kind)?;
+                membership = Some(Membership {
+                    kind,
+                    target: change.user_id().to_string(),
+                    target_name: change
+                        .display_name()
+                        .unwrap_or_else(|| change.user_id().to_string()),
+                });
+                (MessageKind::Membership, String::new(), None)
+            } else if let TimelineItemContent::MsgLike(MsgLikeContent {
+                kind: matrix_sdk_ui::timeline::MsgLikeKind::Sticker(sticker),
+                ..
+            }) = content
+            {
+                let body = sticker.content().body.clone();
+                let size = sticker.content().info.size;
+                (MessageKind::Sticker, body.clone(), attachment(&body, size))
+            } else if let TimelineItemContent::MsgLike(MsgLikeContent {
+                kind: matrix_sdk_ui::timeline::MsgLikeKind::Poll(state),
+                ..
+            }) = content
+            {
+                let projected = polls::project(state, event.sender(), own_user);
+                let question = projected.question.clone();
+                poll = Some(projected);
+                (MessageKind::Poll, question, None)
             } else {
                 return None;
             };
@@ -454,6 +670,9 @@ fn rows<'a>(
                 attachment,
                 delivery: delivery(event.send_state()),
                 reply: msglike.and_then(reply_target),
+                reply_to: msglike
+                    .and_then(|content| content.in_reply_to.as_ref())
+                    .map(|reply| reply.event_id.to_string()),
                 reactions: msglike
                     .map(|content| reactions(content, own_user))
                     .unwrap_or_default(),
@@ -479,6 +698,9 @@ fn rows<'a>(
                     event.send_state(),
                     Some(EventSendState::SendingFailed { .. })
                 ) && event.local_echo_send_handle().is_some(),
+                membership,
+                poll,
+                voice,
             })
         })
         .collect()
@@ -521,6 +743,45 @@ fn fetch_reply_details<'a>(
                 let _ = timeline.fetch_details_for_event(&id).await;
             });
         }
+    }
+}
+
+/// Recently opened rooms' live timelines, most recent first (#173). Going
+/// back to one of them subscribes to the timeline already in memory, with
+/// its loaded history, instead of building and paginating a new one.
+pub(crate) struct RecentTimelines<T = Arc<Timeline>>(
+    Arc<std::sync::Mutex<std::collections::VecDeque<(String, T)>>>,
+);
+impl<T> Clone for RecentTimelines<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+impl<T> Default for RecentTimelines<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+impl<T: Clone> RecentTimelines<T> {
+    /// Rooms kept open; older ones are dropped and rebuilt when reopened.
+    pub(crate) const LIMIT: usize = 8;
+
+    pub(crate) fn get(&self, room: &str) -> Option<T> {
+        let mut list = self.0.lock().ok()?;
+        let index = list.iter().position(|(id, _)| id == room)?;
+        let entry = list.remove(index)?;
+        let value = entry.1.clone();
+        list.push_front(entry);
+        Some(value)
+    }
+
+    pub(crate) fn insert(&self, room: String, value: T) {
+        let Ok(mut list) = self.0.lock() else {
+            return;
+        };
+        list.retain(|(id, _)| *id != room);
+        list.push_front((room, value));
+        list.truncate(Self::LIMIT);
     }
 }
 
@@ -590,7 +851,14 @@ impl Account {
             // Opening can wait on the network or the stores indefinitely. Bound
             // each attempt so a stuck one is replaced instead of loading forever.
             let mut attempt = 0u32;
-            let (timeline, mut items, updates) = loop {
+            let live = root.is_none() && target.is_none();
+            let cached = if live { account.recent_timelines.get(&room_id) } else { None };
+            let reused = cached.is_some();
+            let (timeline, mut items, updates) = if let Some(timeline) = cached {
+                tracing::info!(name: "room_open_reused", generation);
+                let (items, updates) = Box::pin(timeline.subscribe()).await;
+                (timeline, items, updates)
+            } else { loop {
                 let span = tracing::info_span!("room_open", generation, attempt, elapsed_ms=tracing::field::Empty, cancelled=tracing::field::Empty);
                 let opened = tokio::time::timeout(OPEN_TIMEOUT, open::step(span, async {
                     let timeline = Box::pin(open::timeline(&room, focus.clone())).await?;
@@ -614,8 +882,12 @@ impl Account {
                         attempt = attempt.saturating_add(1);
                     }
                 }
-            };
+            }};
+            if live && !reused {
+                account.recent_timelines.insert(room_id.clone(), timeline.clone());
+            }
             let conversation = Conversation {
+                media_cache: account.media_cache.clone(),
                 timeline: timeline.clone(),
                 read_updates: Some(account.thread_read_updates.clone()), root: root.clone(),
             };
@@ -661,8 +933,9 @@ impl Account {
             // is suspended at a yield. JoinSet also aborts it on selection/account drop.
             let mut initial_page = tokio::task::JoinSet::new();
             let initial_timeline = timeline.clone();
-            if target.is_none() { initial_page.spawn(async move { initial_timeline.paginate_backwards(30).await }); }
-            let mut initial_pending = target.is_none();
+            // A reused timeline already holds its history.
+            let mut initial_pending = target.is_none() && !reused;
+            if initial_pending { initial_page.spawn(async move { initial_timeline.paginate_backwards(30).await }); }
             let (_typing_guard, mut typing) = room.subscribe_to_typing_notifications();
             let mut room_updates = room.subscribe_to_updates();
             let mut cache_updates = account.client.event_cache().subscribe_to_room_generic_updates();
@@ -745,6 +1018,33 @@ impl Account {
 }
 
 #[cfg(test)]
+mod recent_timeline_tests {
+    use super::RecentTimelines;
+
+    #[test]
+    fn recent_timelines_keep_the_most_recent_rooms() {
+        let recent = RecentTimelines::<u32>::default();
+        for room in 0..RecentTimelines::<u32>::LIMIT as u32 {
+            recent.insert(format!("room-{room}"), room);
+        }
+        // Reopening the oldest makes it the most recent, so the next new room
+        // evicts the one after it instead.
+        assert_eq!(recent.get("room-0"), Some(0));
+        recent.insert("room-new".into(), 99);
+        assert_eq!(recent.get("room-0"), Some(0));
+        assert_eq!(recent.get("room-1"), None);
+        assert_eq!(recent.get("room-new"), Some(99));
+        // Inserting a room again replaces its timeline without duplicating it.
+        recent.insert("room-new".into(), 100);
+        assert_eq!(recent.get("room-new"), Some(100));
+        assert_eq!(
+            recent.0.lock().unwrap().len(),
+            RecentTimelines::<u32>::LIMIT
+        );
+    }
+}
+
+#[cfg(test)]
 mod open_retry_tests {
     #[test]
     fn retry_delay_doubles_and_caps() {
@@ -788,7 +1088,13 @@ mod tests {
             }))
             .expect("SDK attachment fixture");
             let (kind, body, attachment) = message_content(&content);
-            assert!(kind == expected && body.is_empty());
+            // An image keeps its caption as text; other files are only files.
+            let caption = if kind == MessageKind::Image {
+                "sample caption"
+            } else {
+                ""
+            };
+            assert!(kind == expected && body == caption);
             let attachment = attachment.expect("attachment metadata");
             assert!(attachment.filename == "sample.bin" && attachment.size == Some(2048));
         }
@@ -835,8 +1141,8 @@ mod tests {
     fn sdk_reactions_count_distinct_senders_and_own_reaction_and_thread_count() {
         let mut content = MsgLikeContent::redacted();
         for sender in [
-            user_id!("@alex:example.invalid"),
             user_id!("@me:example.invalid"),
+            user_id!("@alex:example.invalid"),
         ] {
             content.reactions.entry("👍".into()).or_default().insert(
                 sender.to_owned(),
@@ -851,6 +1157,20 @@ mod tests {
             mapped.len() == 1 && mapped[0].key == "👍" && mapped[0].count == 2 && mapped[0].mine
         );
         assert!(!reactions(&content, user_id!("@else:example.invalid"))[0].mine);
+        assert_eq!(
+            mapped[0].senders,
+            ["@alex:example.invalid", "@me:example.invalid"]
+        );
+        content
+            .reactions
+            .get_mut("👍")
+            .unwrap()
+            .shift_remove(user_id!("@alex:example.invalid"));
+        let updated = reactions(&content, user_id!("@me:example.invalid"));
+        assert_eq!(updated[0].senders, ["@me:example.invalid"]);
+        assert_eq!(updated[0].count, updated[0].senders.len());
+        content.reactions.get_mut("👍").unwrap().clear();
+        assert!(reactions(&content, user_id!("@me:example.invalid")).is_empty());
         assert!(thread_reply_count(&content) == 0);
         content.thread_summary = Some(ThreadSummary {
             latest_event: TimelineDetails::Unavailable,

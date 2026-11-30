@@ -1,4 +1,4 @@
-//! The conversation column: header, timeline, composer and typing row.
+//! The conversation column: header, timeline, typing row and composer.
 use super::*;
 use gpui_kit::component::spinner::Spinner;
 use twayblade_core::conversation::TimelineStatus;
@@ -52,14 +52,17 @@ impl MatrixApp {
                 )
                 .into_any_element();
         };
-        let load = self.room_load(&room.id);
+        let voice_channel = self.is_voice_channel(&room.id);
+        let load = if voice_channel {
+            RoomLoad::Ready
+        } else {
+            self.room_load(&room.id)
+        };
         let ready = self.snapshot.timeline_ready && !self.preview && !self.busy;
         let editable = !self.busy && (self.preview || self.snapshot.timeline_ready);
         let empty = self.composer.read(cx).value().trim().is_empty();
         let editing = self.edit_session.as_ref().is_some_and(|s| !s.in_thread);
-        let stacked = !self.attachment_drafts.is_empty()
-            || self.attachment_pending > 0
-            || (self.preview && self.attachment_sample);
+        let stacked = !self.attachments.is_empty() || (self.preview && self.attachment_sample);
         let details_shown = self.details_open || self.profile.is_some() || self.thread.is_some();
 
         let room_icon = if room.direct || room.avatar.is_some() {
@@ -124,6 +127,9 @@ impl MatrixApp {
             .child(room_icon)
             .child(
                 div()
+                    .id("room-title")
+                    .role(Role::Heading)
+                    .aria_label(room.name.clone())
                     .flex_none()
                     .max_w(px(260.))
                     .truncate()
@@ -222,7 +228,7 @@ impl MatrixApp {
                     .accessibility_label("Room info")
                     .tooltip("Room Info  ⌥⌘I")
                     .selected(details_shown)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_details(window, cx))),
             );
 
         let call_banner = self.call_banner(&room.id, cx);
@@ -232,7 +238,7 @@ impl MatrixApp {
             self.room_load_error(load, cx)
         } else if self.groups.is_empty() && room.info_channel {
             self.blocks_empty(&room, cx)
-        } else if self.groups.is_empty() {
+        } else if voice_channel || self.groups.is_empty() {
             v_flex()
                 .flex_1()
                 .min_h_0()
@@ -245,7 +251,16 @@ impl MatrixApp {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(room.name.clone()),
                 )
-                .child(div().text_color(muted).child("No messages yet."))
+                // Minimal placeholder reusing the existing empty-state layout.
+                .child(div().text_color(muted).child(if voice_channel {
+                    if self.live_call().is_some_and(|call| call.room_id == room.id) {
+                        "Audio only."
+                    } else {
+                        "Join voice to start talking."
+                    }
+                } else {
+                    "No messages yet."
+                }))
                 .into_any_element()
         } else {
             let weak = cx.weak_entity();
@@ -263,10 +278,22 @@ impl MatrixApp {
             .flex_1()
             .min_h_0()
             .with_jump_button_label("Jump to latest")
+            .with_label(format!("Messages in {}", room.name))
             // Kit defaults to 32px between rows; groups own their 6px spacing.
             .with_row_style(StyleRefinement::default().px_0().pb_0())
             .into_any_element()
         };
+        // The messages area F6 lands in; never a Tab stop itself.
+        let body = v_flex()
+            .id("timeline-area")
+            .track_focus(&self.timeline_area)
+            .relative()
+            .flex_1()
+            .min_h_0()
+            // First, so it sees scroll events before the timeline does.
+            .child(crate::ui::swipe_reply::swipe_capture(cx.weak_entity()))
+            .child(body)
+            .into_any_element();
 
         let timeline_notice =
             if load == RoomLoad::Loading || (self.groups.is_empty() && load != RoomLoad::Ready) {
@@ -303,143 +330,35 @@ impl MatrixApp {
                 .children(notices.into_iter().enumerate().map(note))
                 .when(self.emoji_picker.is_some(), |view| {
                     view.child(motion::rise(
-                        div().child(self.emoji_panel(cx)),
+                        // A click anywhere else closes the picker, as menus do.
+                        div()
+                            .on_mouse_down_out(cx.listener(
+                                |this, event: &MouseDownEvent, _, cx| {
+                                    this.dismiss_emoji(event.position, cx)
+                                },
+                            ))
+                            .child(self.emoji_panel(cx)),
                         "emoji-picker-motion",
                         self.snapshot.reduce_motion,
                     ))
                 })
-                // A composer box: the message field, then a quiet toolbar row with
-                // attach, emoji and send, as in Slack and Mail.
-                .child(
-                    v_flex()
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(cx.theme().input)
-                        .bg(palette.field)
-                        .when(stacked, |view| view.child(self.attachment_tray(cx)))
-                        .children(self.edit_bar(false, cx))
-                        .child(
-                            self.composer_keys(div().id("composer-panel"), false, cx)
-                                // The text field binds ↑/↓ itself; take them first only when they
-                                // start or step an edit.
-                                // Escape inside the field cancels an edit; the field would
-                                // otherwise take the key.
-                                .capture_action(cx.listener(
-                                    |this, _: &gpui_kit::component::input::Escape, window, cx| {
-                                        if this
-                                            .edit_session
-                                            .as_ref()
-                                            .is_some_and(|session| !session.in_thread)
-                                        {
-                                            this.end_edit(window, cx);
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                ))
-                                .capture_action(cx.listener(
-                                    |this, _: &gpui_kit::component::input::MoveUp, window, cx| {
-                                        if this.edit_navigation_key("up", false, window, cx) {
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                ))
-                                .capture_action(cx.listener(
-                                    |this, _: &gpui_kit::component::input::MoveDown, window, cx| {
-                                        if this.edit_navigation_key("down", false, window, cx) {
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                ))
-                                .min_w_0()
-                                .px(px(12.))
-                                .pt(px(8.))
-                                .pb(px(2.))
-                                .child(
-                                    Textarea::new(&self.composer)
-                                        .accessibility_id("composer")
-                                        .appearance(false)
-                                        .w_full()
-                                        .disabled(!editable)
-                                        .aria_label("Message")
-                                        .on_paste(move |clipboard, window, cx| {
-                                            paste_target
-                                                .update(cx, |this, cx| {
-                                                    this.paste_attachment(clipboard, window, cx)
-                                                })
-                                                .unwrap_or(false)
-                                        }),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .h(px(34.))
-                                .px(px(6.))
-                                .gap(px(2.))
-                                .child(div().flex_1())
-                                .child(
-                                    Button::new("attach-file")
-                                        .ghost()
-                                        .size(px(26.))
-                                        .icon(IconName::Paperclip)
-                                        .accessibility_label("Attach file")
-                                        .tooltip("Attach File…")
-                                        .disabled(
-                                            !editable
-                                                || self.preview
-                                                || self.attachment_drafts.len()
-                                                    + self.attachment_pending
-                                                    >= crate::ui::attachments::MAX_ATTACHMENTS,
-                                        )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.choose_attachment(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("emoji-open")
-                                        .ghost()
-                                        .size(px(26.))
-                                        .icon(IconName::FaceSlightlySmiling)
-                                        .accessibility_label("Choose emoji")
-                                        .tooltip("Emoji")
-                                        .disabled(!editable && !self.preview)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_emoji(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("send")
-                                        .primary()
-                                        .h(px(26.))
-                                        .w(px(30.))
-                                        .ml(px(4.))
-                                        .rounded(px(6.))
-                                        .icon(IconName::Send)
-                                        .accessibility_label(if editing {
-                                            "Save edit"
-                                        } else {
-                                            "Send message"
-                                        })
-                                        .tooltip(if editing { "Save  ↩" } else { "Send  ↩" })
-                                        .disabled(
-                                            !ready
-                                                || (empty && self.attachment_drafts.is_empty())
-                                                || self.attachment_pending > 0
-                                                || self.sending.contains(&room.id),
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.send(window, cx)
-                                            }),
-                                        ),
-                                ),
-                        ),
-                )
+                .children(self.mention_panel(false, cx).map(|panel| {
+                    motion::rise(
+                        div().child(panel),
+                        "mention-list-motion",
+                        self.snapshot.reduce_motion,
+                    )
+                }))
                 .child(
                     div()
                         .h(px(18.))
                         .pl(px(4.))
                         .text_size(px(11.))
                         .text_color(muted)
+                        // Nobody typing: who has read up to the latest message.
+                        .when(typing.is_empty(), |line| {
+                            line.children(self.seen_by_row(cx))
+                        })
                         .when(!typing.is_empty(), |line| {
                             // Who is typing (avatars), a pulse, then the accessible text.
                             let reduce = self.snapshot.reduce_motion;
@@ -477,6 +396,173 @@ impl MatrixApp {
                             ))
                         }),
                 )
+                // While a voice message records, its bar takes the composer's place.
+                .when(self.voice_recorder.is_some(), |view| {
+                    view.child(self.voice_recording_bar(cx))
+                })
+                // Reserve action width beside the growing field so text wraps
+                // before the buttons rather than underneath them.
+                .when(self.voice_recorder.is_none(), |view| {
+                    view.child(
+                v_flex()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(cx.theme().input)
+                    .bg(palette.field)
+                    .when(stacked, |view| view.child(self.attachment_tray(false, cx)))
+                    .children(self.edit_bar(false, cx))
+                    .children(self.reply_bar(cx))
+                    .child(
+                        h_flex()
+                            .items_end()
+                            .min_w_0()
+                            .child(
+                                self.composer_keys(div().id("composer-panel"), false, cx)
+                                    // The text field binds ↑/↓ itself; take them first only when they
+                                    // start or step an edit.
+                                    // Escape inside the field cancels an edit; the field would
+                                    // otherwise take the key.
+                                    .capture_action(cx.listener(
+                                        |this,
+                                         _: &gpui_kit::component::input::Escape,
+                                         window,
+                                         cx| {
+                                            if this
+                                                .edit_session
+                                                .as_ref()
+                                                .is_some_and(|session| !session.in_thread)
+                                            {
+                                                this.end_edit(window, cx);
+                                                cx.stop_propagation();
+                                            } else if this.open_reply().is_some() {
+                                                this.cancel_reply(cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(
+                                        |this,
+                                         _: &gpui_kit::component::input::MoveUp,
+                                         window,
+                                         cx| {
+                                            if this.edit_navigation_key("up", false, window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(
+                                        |this,
+                                         _: &gpui_kit::component::input::MoveDown,
+                                         window,
+                                         cx| {
+                                            if this.edit_navigation_key("down", false, window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .child({
+                                        let composer = self.composer.clone();
+                                        self.selection_bar
+                                            .update(cx, |bar, cx| bar.track(&composer, cx));
+                                        self.selection_bar.clone()
+                                    })
+                                    .child(
+                                        Textarea::new(&self.composer)
+                                            .context_menu(
+                                                crate::ui::keyboard::composer_context_menu(
+                                                    self.composer.clone(),
+                                                ),
+                                            )
+                                            .accessibility_id("composer")
+                                            .appearance(false)
+                                            .w_full()
+                                            .disabled(!editable)
+                                            .aria_label("Message")
+                                            .on_paste(move |clipboard, window, cx| {
+                                                paste_target
+                                                    .update(cx, |this, cx| {
+                                                        this.paste_attachment(
+                                                            false, clipboard, window, cx,
+                                                        )
+                                                    })
+                                                    .unwrap_or(false)
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .h(px(42.))
+                                    .pr(px(6.))
+                                    .gap(px(2.))
+                                    .child(self.composer_more_menu(editable, cx))
+                                    .child(
+                                        Button::new("attach-file")
+                                            .ghost()
+                                            .size(px(26.))
+                                            .icon(IconName::Paperclip)
+                                            .accessibility_label("Attach file")
+                                            .tooltip("Attach File…")
+                                            .disabled(
+                                                !editable
+                                                    || self.preview
+                                                    || self.attachments.full(),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.choose_attachment(false, window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("emoji-open")
+                                            .ghost()
+                                            .size(px(26.))
+                                            .icon(IconName::FaceSlightlySmiling)
+                                            .accessibility_label("Choose emoji")
+                                            .tooltip("Emoji")
+                                            .disabled(!editable && !self.preview)
+                                            .on_click(cx.listener(
+                                                |this, event: &ClickEvent, window, cx| {
+                                                    this.toggle_emoji(event.position(), window, cx)
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("send")
+                                            .primary()
+                                            .h(px(26.))
+                                            .w(px(30.))
+                                            .ml(px(4.))
+                                            .rounded(px(6.))
+                                            .icon(IconName::Send)
+                                            .accessibility_label(if editing {
+                                                "Save edit"
+                                            } else {
+                                                "Send message"
+                                            })
+                                            .tooltip(if editing {
+                                                "Save  ↩"
+                                            } else {
+                                                "Send  ↩"
+                                            })
+                                            .disabled(
+                                                !ready
+                                                    || (empty
+                                                        && self.attachments.drafts.is_empty())
+                                                    || self.attachments.pending > 0
+                                                    || self.sending.contains(&room.id),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.send(window, cx)
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+                })
                 .into_any_element()
         };
         let info_channel = room.info_channel;
@@ -488,20 +574,113 @@ impl MatrixApp {
             .bg(cx.theme().background)
             .child(header)
             .children(call_banner)
+            .children(self.offline_banner(cx))
             .when(self.show_security_notice(), |view| {
                 view.child(self.security_notice(cx))
             })
             .child(body)
-            .child(composer)
+            .when(!voice_channel, |view| view.child(composer))
             .on_drop::<ExternalPaths>(cx.listener(
                 move |this, paths: &ExternalPaths, window, cx| {
-                    // No composer to stage files for in an information channel.
-                    if !info_channel {
-                        this.add_attachments(paths.0.iter().cloned(), window, cx);
+                    // No composer to stage files for in a voice or information channel.
+                    if info_channel
+                        || this
+                            .navigation
+                            .selected_room
+                            .as_ref()
+                            .is_some_and(|room| this.is_voice_channel(room))
+                    {
+                        return;
                     }
+                    this.add_attachments(false, paths.0.iter().cloned(), window, cx);
                 },
             ))
             .into_any_element()
+    }
+
+    /// The people whose read receipt is on the latest message, in groups and
+    /// direct messages alike. None until someone besides you has read it.
+    fn seen_by_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.snapshot.timeline_ready {
+            return None;
+        }
+        let latest = self
+            .snapshot
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.event_id.is_some())?;
+        let names: Vec<String> = latest
+            .read_by
+            .iter()
+            .map(|user| self.reader_name(user))
+            .collect();
+        let text = model::seen_by_line(&names)?;
+        // Clicking the line lists everyone who has read it.
+        Some(
+            // Left-aligned under the composer's edge, like the typing line.
+            h_flex()
+                .id("seen-by")
+                .w_full()
+                .justify_start()
+                .min_w_0()
+                .child(
+                    self.read_by_popover(
+                        "latest",
+                        &latest.read_by,
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .min_w_0()
+                            .child(Icon::new(IconName::CheckCheck).size(px(12.)))
+                            .child(div().min_w_0().truncate().child(text.clone())),
+                        format!("{text}. Show everyone who has read it"),
+                        cx,
+                    ),
+                )
+                .test_support()
+                .into_any_element(),
+        )
+    }
+
+    /// A slim strip under the header while there is no connection. The messages
+    /// below are the saved ones; anything you send is queued and goes out when
+    /// the connection returns.
+    fn offline_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.snapshot.offline && !self.snapshot.no_network {
+            return None;
+        }
+        let palette = theme::palette(cx);
+        let text = "No internet connection. Showing saved messages.";
+        Some(motion::rise(
+            h_flex()
+                .id("offline-banner")
+                .role(Role::Status)
+                .aria_label(text)
+                .test_support()
+                .h(px(28.))
+                .flex_none()
+                .px(px(16.))
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(palette.warning_background)
+                .text_size(px(12.))
+                .child(
+                    Icon::new(IconName::WifiOff)
+                        .size(px(13.))
+                        .text_color(palette.warning),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(text)),
+            "offline-banner-motion",
+            self.snapshot.reduce_motion,
+        ))
+    }
+
+    /// Sample for `--preview-offline`. Never shown with a live account.
+    pub(crate) fn preview_offline(&mut self) {
+        self.snapshot.offline = true;
+        self.snapshot.sync_status = "Offline · reconnecting…".into();
     }
 
     /// The shown room's loading state, as the view presents it.
@@ -596,6 +775,7 @@ impl MatrixApp {
             )
             .child(
                 Button::new("room-retry")
+                    .icon(IconName::RefreshCw)
                     .outline()
                     .mt(px(8.))
                     .h(px(28.))

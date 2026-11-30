@@ -13,11 +13,13 @@ the version that is built and tested.
 rustup component add rustfmt clippy
 git clone https://github.com/zerw0/twayblade.git
 cd twayblade
-git switch -c feature/my-feature
+git switch -c feature/my-feature origin/develop
 ```
 
 The repository is private. Follow [AGENTS.md](AGENTS.md): use one branch per
-feature and a separate worktree for concurrent work. Keep Cargo.lock committed;
+feature, based on `develop` and merged back into it, and a separate worktree for
+concurrent work. `develop` reaches `main` in release pull requests; only `main`
+builds binaries. Keep Cargo.lock committed;
 use `--locked`. The first GPUI build downloads and compiles many dependencies.
 GPUI Kit is pinned to 0.9.1 with its matching GPUI snapshot. Cargo.lock also pins
 the compatible Taffy/unicode-properties versions needed by Kit's test features.
@@ -156,7 +158,9 @@ cargo run --locked -p twayblade -- --preview-notification
 cargo run --locked -p twayblade -- --preview-directory
 cargo run --locked -p twayblade -- --preview-invites
 cargo run --locked -p twayblade -- --preview-viewer
+cargo run --locked -p twayblade -- --preview-subspaces
 cargo run --locked -p twayblade -- --preview-large
+cargo run --locked -p twayblade -- --preview-verify-start
 ```
 
 `--preview-notification --preview-no-message-preview` shows the private “New message”
@@ -243,6 +247,25 @@ sync (long polling) or member fetching, retain their own limits. Unknown room
 encryption state is fetched through the SDK before timeline construction;
 a fetch failure leaves the room retrying, without assuming it is unencrypted.
 
+Sync lifecycle events (for a room list that stops updating after sleep, a
+network change, a token refresh or a restart). The event name carries the
+reason; only counts and flags are written (`rooms`, `failures`, `delay_ms`,
+`active`, `empty`, `status`: 0 connecting, 1 syncing, 2 connected, 3 offline,
+4 failed, 5 stopped):
+
+- `sync_state_running` / `sync_state_offline`: the SDK sync service changed state.
+- `sync_restart_scheduled_error|idle|terminated`, then `sync_restart`: the
+  service stopped and a restart is waiting out its backoff.
+- `session_state_active|soft_logged_out|hard_logged_out`: login state changes.
+- `room_stream_end_*` (`room_updates_closed`, `session_inactive`,
+  `selection_closed`, `subscriptions_closed`, `sync_state_closed`,
+  `room_list_closed`): why the room list stream ended. `room_stream_task_end`
+  and `room_stream_restart` show the backend noticing and starting it again.
+- `rooms_snapshot`: room count and status when either changes.
+- `ui_window_active`: the window gained or lost focus (a wake from sleep shows
+  up here) with the room count the UI holds; `ui_room_state` adds `rooms` and
+  `empty` (timeline has no items).
+
 Remove `TWAYBLADE_LOG` from the environment to disable logging. Log files are not
 automatically uploaded. Isolated reproduction commands and their limitations
 are in [the integration guide](tests/integration/README.md).
@@ -265,8 +288,11 @@ claiming it passed. Use `--offline` only after dependencies are cached.
 `target/` grows with every dependency update and feature combination. To keep
 it bounded, run cargo through `scripts/cargo-pruned` (needs Python 3), for
 example `scripts/cargo-pruned build --locked -p twayblade`. For each distinct
-command it keeps the latest build and the one before, and deletes everything
-else under `target/<profile>/`. Add `--dry-run` to list what would go.
+command it keeps the latest build and removes superseded hashed artifacts under
+`target/<profile>/{deps,build,.fingerprint,incremental}`. Shared dependencies
+remain cached. Add `--dry-run` to list what would go. The macOS helper uses this
+cleanup after each successful build and requires Python 3; failed builds do not
+trigger cleanup.
 
 ## Isolated Matrix integration tests
 
@@ -306,6 +332,58 @@ then run `direnv allow`. It contains only `use flake`. Nix packages do not confi
 the host GPU, desktop, user DBus session or keyring; non-NixOS graphics integration
 may need host-specific setup. Apple signing tools are isolated from Nix SDK settings.
 
+### Nix package and overlay
+
+The flake exports `packages.<system>.default` (also `twayblade`),
+`apps.<system>.default` and `overlays.default`. Supported Nix systems are
+`aarch64-darwin`, `x86_64-linux` and `aarch64-linux`. The pinned Nixpkgs 26.11
+rejects `x86_64-darwin`; Intel macOS uses the standard Rust setup above, not a
+claimed Nix package or shell. Windows likewise uses its standard toolchain.
+
+From the checkout, inside the development shell:
+
+```sh
+nix flake check --no-build --all-systems
+nix build .#default
+nix run .#default -- --preview   # offline sample data
+```
+
+`nix build` produces a release binary without installing it into your profile.
+On macOS the output includes `Applications/Twayblade.app`, bundle permission
+descriptions and a `bin/twayblade` link; Linux includes a launcher and runtime
+library wrapper. This is a locally built Nix package, not a Developer ID-signed
+or notarized distribution. Packaging alone does not establish call permissions,
+notifications, session restoration or graphics/media acceptance on a machine.
+
+The package builds offline from `Cargo.lock`, with crate checksums enforced by
+Nix. LiveKit's prebuilt WebRTC `webrtc-a545de4` archive is a separate SHA-256-pinned
+input (`nix/webrtc-sources.nix`), supplied through `LK_CUSTOM_WEBRTC`; the Rust
+build does not download it. This does not build WebRTC itself from source.
+The existing GPUI Kit runtime-shader feature avoids an undeclared Xcode Metal
+compiler step. Linux package builds and shells use clang 21 for WebRTC's pinned
+libc++ headers. The app and full WebRTC notices are installed with the package.
+Only Cargo inputs, `.cargo`, crates, scripts, the development bundle metadata,
+vendored patches and licenses enter the application source hash; editing the
+plan or development docs does not require recompiling the app.
+
+After the packaging change is available on the chosen Git revision, install a
+profile package explicitly with `nix profile install github:zerw0/twayblade`.
+For NixOS or nix-darwin, add the input and overlay to your existing configuration:
+
+```nix
+inputs.twayblade.url = "github:zerw0/twayblade";
+
+# In the NixOS/nix-darwin module, with inputs in scope:
+nixpkgs.overlays = [ inputs.twayblade.overlays.default ];
+environment.systemPackages = [ pkgs.twayblade ];
+```
+
+Package outputs use the committed Nixpkgs lock. An overlay uses its caller's
+Nixpkgs and needs Rust 1.99 or newer, and LLVM 21 on Linux. Configure the host's
+GPU, desktop, DBus, keyring and permissions separately. No profile or system
+configuration is changed by building the package. Keep `Cargo.lock`,
+`flake.lock` and the WebRTC archive hashes together when updating dependencies.
+
 ## AI design tooling
 
 UI work uses the user-requested [UI/UX Pro Max skill](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill)
@@ -341,3 +419,34 @@ Before publication, inspect staged changes and run a secret scanner.
 - **Missing history:** native sliding sync is required; no legacy fallback exists.
 - **Unable to decrypt:** verification/recovery UI is pending. Preserve device
   keys and state; re-login or store deletion is not a recovery procedure.
+
+## Space channels (development)
+
+Select a space where you can add rooms, choose **+**, and enter a name. The
+current space is used automatically. Turn on **Voice channel** to create a voice
+channel; otherwise it creates a text channel. Enabled switches use the accent
+color. Voice-channel encryption is mandatory, so it has no separate toggle. Voice channels offer **Join voice**
+and reuse the current native call controls, without text chat or ringing.
+Home holds DMs and received conversations outside your spaces. A DM started from
+a member's profile opens in Home.
+
+This is initial channel wiring. Voice channels require the same MatrixRTC/LiveKit
+server support and media encryption as native calls. Actual two-device voice
+channel operation and Element interoperability have not been accepted yet.
+
+## Subspace navigation
+
+The far-left rail lists top-level spaces. Inside a selected space, joined
+subspaces appear in the conversation list with their own avatars and disclosure
+arrows. Expand them to see their rooms and nested subspaces; collapsing a group
+keeps the open conversation selected. Right-click a subspace to browse or leave
+it. Search still finds conversations across spaces. An orphaned joined subspace
+remains available in the rail.
+
+`--preview-subspaces` shows this arrangement with explicitly offline sample data.
+
+To create a subspace, select its parent space, choose **+**, enter a name and
+turn on **Subspace**, then choose **Create Subspace**. Subspace and Voice channel
+are mutually exclusive. Subspaces have no message-encryption toggle: they are
+containers, while encryption is configured on their text or voice channels.
+The new subspace allows members of its parent to join and appears through sync.

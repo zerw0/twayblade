@@ -70,6 +70,7 @@ fn failure(error: ImageError) -> &'static str {
         ImageError::Unavailable => "This image is no longer available in the conversation.",
         ImageError::Cancelled => "Image loading cancelled.",
         ImageError::Save => "The image could not be saved. Choose another location and try again.",
+        ImageError::NotDownloaded => "This image hasn't been downloaded yet.",
     }
 }
 impl Viewer {
@@ -430,6 +431,14 @@ impl MatrixApp {
         let v = self.viewer.as_ref().expect("viewer");
         let entry = &v.entries[v.index].message;
         let (viewport, rendered) = v.geometry(window);
+        // What a screen reader hears: which image, and who sent it.
+        let image_name = entry
+            .attachment
+            .as_ref()
+            .map(|a| a.filename.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "Image".into());
+        let position = format!("Image {} of {}", v.index + 1, v.entries.len());
         let ready = matches!(v.load, ImageLoad::Ready { .. });
         let saveable = ready
             || (!self.preview
@@ -492,6 +501,8 @@ impl MatrixApp {
             ImageLoad::Ready { render, .. } => canvas.child(
                 div()
                     .id("viewer-image")
+                    .role(Role::Image)
+                    .aria_label(format!("{image_name}, sent by {}", entry.display_name))
                     .absolute()
                     .left((viewport.width - rendered.width) / 2. + v.pan.x)
                     .top((viewport.height - rendered.height) / 2. + v.pan.y)
@@ -569,6 +580,9 @@ impl MatrixApp {
             .unwrap_or_default();
         v_flex()
             .id("image-viewer")
+            .role(Role::Dialog)
+            .aria_label(format!("Image viewer, {position}"))
+            .test_support()
             .absolute()
             .inset_0()
             .size_full()
@@ -578,6 +592,14 @@ impl MatrixApp {
             .bg(cx.theme().background)
             .track_focus(&v.focus)
             .key_context("ImageViewer")
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if let MouseButton::Navigate(direction) = event.button {
+                    if direction == NavigationDirection::Back {
+                        this.close_viewer(window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 self.toolbar("viewer-toolbar", cx)
                     .pl(px(if cfg!(target_os = "macos") { 96. } else { 16. }))
@@ -596,7 +618,14 @@ impl MatrixApp {
                             cx.listener(|this, _, window, cx| this.step_image(-1, window, cx)),
                         ),
                     )
-                    .child(div().child(format!("{} / {}", v.index + 1, v.entries.len())))
+                    .child(
+                        div()
+                            .id("viewer-position")
+                            .role(Role::Status)
+                            .aria_label(position.clone())
+                            .test_support()
+                            .child(format!("{} / {}", v.index + 1, v.entries.len())),
+                    )
                     .child(
                         button(
                             "viewer-next",

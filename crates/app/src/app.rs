@@ -6,11 +6,11 @@ use std::{
 
 use gpui_kit::component::{
     input::{InputEvent, InputState, TextareaState},
-    message_scroller::MessageScrollerState,
     *,
 };
 use gpui_kit::*;
 
+use crate::ui::message_scroller::MessageScrollerState;
 use crate::{
     backend::{self, Backend, LoginOptions, Profile, Snapshot, TimelineAction},
     model::{self, Navigation},
@@ -32,7 +32,8 @@ gpui_kit::actions!(
         JoinSpace,
         ToggleSidebar,
         NavigateBack,
-        NavigateForward
+        NavigateForward,
+        CloseWindow
     ]
 );
 
@@ -47,8 +48,58 @@ pub(super) struct ProfilePage {
     pub error: String,
 }
 
-// Call actions used by `ui::calls`.
+// Service action contracts used by the views.
 impl MatrixApp {
+    /// Applies the update settings immediately through the serialized
+    /// preference writer.
+    pub fn set_update_preferences(
+        &mut self,
+        enabled: bool,
+        channel: twayblade_platform::updates::Channel,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.updates = twayblade_platform::updates::Preferences { enabled, channel };
+        if let Some(backend) = &self.backend {
+            backend.configure_updates(self.preferences.updates);
+        }
+        self.save_preferences(window, cx);
+        cx.notify();
+    }
+
+    /// Starts the installer download for a direct-download install.
+    pub fn download_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.job(
+            window,
+            cx,
+            |backend| backend.download_update(),
+            |this, result, _, _| {
+                if let Err(error) = result {
+                    this.status = error.to_string();
+                }
+            },
+        );
+    }
+
+    /// Opens the downloaded, checked installer (not during a call).
+    pub fn open_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.job(
+            window,
+            cx,
+            |backend| backend.open_update(),
+            |this, result, _, _| {
+                if let Err(error) = result {
+                    this.status = error.to_string();
+                }
+            },
+        );
+    }
+
+    pub(crate) fn is_voice_channel(&self, room: &str) -> bool {
+        self.snapshot.rooms.iter().any(|entry| {
+            entry.id == room && entry.channel_kind == twayblade_core::channels::ChannelKind::Voice
+        })
+    }
     pub fn start_call(
         &self,
         room_id: String,
@@ -151,6 +202,67 @@ impl MatrixApp {
                 backend::calls::Control::Muted(muted),
             )
     }
+    /// Local playback volume of one participant, 0.0–2.0. Never heard by others.
+    pub fn set_participant_volume(
+        &self,
+        id: String,
+        volume: f32,
+    ) -> Result<(), twayblade_core::calls::CallError> {
+        let ticket = self
+            .snapshot
+            .call
+            .as_ref()
+            .and_then(|call| call.ticket)
+            .ok_or(twayblade_core::calls::CallError::StaleRequest)?;
+        self.backend
+            .as_ref()
+            .ok_or(twayblade_core::calls::CallError::StaleRequest)?
+            .set_participant_volume(ticket, id, volume)
+    }
+    /// Mutes one participant for you only.
+    pub fn set_participant_muted_locally(
+        &self,
+        id: String,
+        muted: bool,
+    ) -> Result<(), twayblade_core::calls::CallError> {
+        let ticket = self
+            .snapshot
+            .call
+            .as_ref()
+            .and_then(|call| call.ticket)
+            .ok_or(twayblade_core::calls::CallError::StaleRequest)?;
+        self.backend
+            .as_ref()
+            .ok_or(twayblade_core::calls::CallError::StaleRequest)?
+            .set_participant_muted_locally(ticket, id, muted)
+    }
+    /// Asks for the list of screens or windows to share (read-only).
+    pub fn request_screen_sources(
+        &self,
+        kind: twayblade_core::calls::SourceKind,
+    ) -> Result<(), twayblade_core::calls::CallError> {
+        self.backend
+            .as_ref()
+            .ok_or(twayblade_core::calls::CallError::StaleRequest)?
+            .request_screen_sources(self.snapshot.account_instance, kind)
+            .map(|_| ())
+    }
+    /// Shares the chosen source, using the ticket of the call being shown.
+    pub fn share_screen_source(
+        &self,
+        selection: twayblade_core::calls::ScreenSelection,
+    ) -> Result<(), twayblade_core::calls::CallError> {
+        let ticket = self
+            .snapshot
+            .call
+            .as_ref()
+            .and_then(|call| call.ticket)
+            .ok_or(twayblade_core::calls::CallError::StaleRequest)?;
+        self.backend
+            .as_ref()
+            .ok_or(twayblade_core::calls::CallError::StaleRequest)?
+            .share_screen_source(ticket, selection)
+    }
     pub fn set_screen_share(&self, share: bool) -> Result<(), twayblade_core::calls::CallError> {
         self.backend
             .as_ref()
@@ -169,6 +281,32 @@ impl MatrixApp {
                 backend::calls::Control::Video(video),
             )
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NavPanel {
+    Thread { room: String, root_event: String },
+    Profile { id: String, name: String },
+    Search,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NavPage {
+    Workspace {
+        space: Option<String>,
+        room: Option<String>,
+        panel: Option<NavPanel>,
+    },
+    Directory {
+        space: Option<String>,
+        room: Option<String>,
+        directory_space: String,
+    },
+    Leave {
+        space: Option<String>,
+        room: Option<String>,
+        leave_space: String,
+    },
 }
 
 pub(super) struct MatrixApp {
@@ -190,9 +328,27 @@ pub(super) struct MatrixApp {
     pub notification_sample: bool,
     pub notification_window_active: bool,
     pub last_notification_click: u64,
+    /// A notification click from another signed-in account, opened once the
+    /// switch to it has landed (#97).
+    pub pending_activation: Option<twayblade_platform::notifications::Activation>,
     pub notification_thread: Option<(String, String)>,
     pub account_name: Option<Entity<InputState>>,
     pub account_edit_busy: bool,
+    /// The message under the pointer; only it renders its action buttons.
+    pub hovered_message: Option<String>,
+    /// Two-finger swipe-to-reply state (ui/swipe_reply.rs).
+    pub(crate) swipe: crate::ui::swipe_reply::SwipeReply,
+    /// Voice messages (#184): a recording in progress, the message playing,
+    /// one loading, and whether the redraw ticker runs.
+    pub voice_recorder: Option<twayblade_media::voice::Recorder>,
+    pub voice_starting: bool,
+    pub voice_playback: Option<crate::ui::voice::VoicePlayback>,
+    pub voice_loading: Option<String>,
+    pub voice_ticking: bool,
+    /// Settings › Chat › Media: bytes the media cache takes, and a clear in
+    /// progress (#174).
+    pub media_cache_size: Option<u64>,
+    pub media_cache_busy: bool,
     pub snapshot: Snapshot,
     pub navigation: Navigation,
     pub groups: Vec<Range<usize>>,
@@ -201,18 +357,42 @@ pub(super) struct MatrixApp {
     pub password: Entity<InputState>,
     pub search: Entity<InputState>,
     pub composer: Entity<TextareaState>,
+    /// Formatting bars over selected text in the room and thread composers.
+    pub(crate) selection_bar: Entity<crate::ui::selection_bar::SelectionBar>,
+    pub(crate) thread_selection_bar: Entity<crate::ui::selection_bar::SelectionBar>,
     composers: HashMap<String, (Entity<TextareaState>, Subscription)>,
     pub scroller: Entity<MessageScrollerState>,
     pub focus: FocusHandle,
     pub options: Option<LoginOptions>,
+    /// The sign-in screen moved past the welcome step to choose a server.
+    pub(super) choosing_server: bool,
+    pub(super) last_login_options: Option<LoginOptions>,
     pub status: String,
     pub busy: bool,
+    /// The sign-in flow is open as a sheet over the workspace, adding another
+    /// account; Cancel returns to the open one.
+    pub(super) adding_account: bool,
+    pub(super) add_account_focus: FocusHandle,
+    /// The title-bar notifications popover.
+    pub(crate) notifications_open: bool,
+    /// The rooms (and their recency) whose previews were last requested.
+    pub(crate) activity_previews_key: Vec<(String, u64)>,
+    pub(crate) notifications_closed_at: Option<std::time::Instant>,
+    pub(crate) notifications_focus: FocusHandle,
     /// The room list column; the space rail stays visible (⌃⌘S).
     pub sidebar_open: bool,
-    /// Room navigation history for Back/Forward (⌘[ / ⌘]).
-    pub(super) history_back: Vec<String>,
-    pub(super) history_forward: Vec<String>,
+    /// Navigation history for Back/Forward (mouse buttons, ⌘[ / ⌘], titlebar).
+    pub(super) history_back: Vec<NavPage>,
+    pub(super) history_forward: Vec<NavPage>,
     navigating_history: bool,
+    /// The space and room each account last showed, by user ID, so switching
+    /// back reopens it. Kept for the life of the window.
+    account_rooms: HashMap<String, (Option<String>, String)>,
+    /// The room to reopen once the switched-to account lists it.
+    restore_room: Option<(Option<String>, String)>,
+    pub(super) pending_history_thread: Option<(String, String)>,
+    /// Space IDs whose conversation-list disclosure is open for this account.
+    pub(super) expanded_subspaces: HashSet<String>,
     /// Sidebar sections the user collapsed, by section key.
     pub(super) collapsed_sections: std::collections::HashSet<&'static str>,
     /// Selected tab of the room Info panel.
@@ -226,6 +406,8 @@ pub(super) struct MatrixApp {
     pub(super) search_open: bool,
     pub(super) search_all_rooms: bool,
     pub(super) search_has_file: bool,
+    /// Only messages from this user (Matrix ID), chosen from the From menu.
+    pub(super) search_sender: Option<String>,
     /// The last focused event scrolled into view, and the one highlighted.
     pub(super) revealed_event: Option<String>,
     /// The DM partners and members last handed to the presence observer.
@@ -239,21 +421,22 @@ pub(super) struct MatrixApp {
     pub(super) avatars: crate::ui::avatars::AvatarCache,
     /// The signed-in user's avatar URL, fetched once per account.
     pub own_avatar: Option<String>,
+    /// The signed-in user's display name, for the Settings sidebar header.
+    pub own_name: Option<String>,
     /// Pressed inside a toolbar row; the next mouse move starts a window drag.
     pub window_drag: bool,
     /// The security reminder strip was dismissed for this session.
     pub security_notice_dismissed: bool,
     pub confirm_session_reset: bool,
     pub emoji_picker: Option<crate::ui::emoji::Picker>,
+    /// Where the press that last closed the picker from outside was (see
+    /// `dismiss_emoji`).
+    pub(crate) emoji_dismissed: Option<Point<Pixels>>,
     pub emoji_search: Entity<InputState>,
     pub emoji_preferences: crate::ui::emoji::Preferences,
-    /// Stacked attachments, in the order they were added, sent with the next message.
-    pub attachment_drafts: Vec<crate::ui::attachments::Staged>,
-    /// Attachments still being read or checked.
-    pub attachment_pending: usize,
-    pub attachment_next_id: u64,
+    /// The main composer's stacked attachments, sent with its next message.
+    pub attachments: crate::ui::attachments::AttachmentStack,
     pub attachment_sample: bool,
-    pub attachment_request: u64,
     pub security_open: bool,
     pub security_restore: bool,
     pub security_reset_confirmation: bool,
@@ -290,9 +473,39 @@ pub(super) struct MatrixApp {
     pub reorder_tip_hidden: bool,
     directory_action_request: u64,
     pub viewer: Option<crate::ui::viewer::Viewer>,
+    /// A profile picture shown full size over the window.
+    pub(crate) avatar_viewer: Option<crate::ui::avatar_viewer::AvatarViewer>,
+    /// Explore Rooms: the public server being browsed; None is your own.
+    pub(crate) explore_server: Option<String>,
+    /// The open `@` list and the people picked in each composer.
+    pub(crate) mention_completion: Option<crate::ui::mentions::MentionCompletion>,
+    /// Per room, like the drafts they belong to.
+    pub(crate) mentions: HashMap<String, Vec<twayblade_core::rich_text::Mention>>,
+    pub(crate) thread_mentions: Vec<twayblade_core::rich_text::Mention>,
+    /// Link previews by URL for this account (Settings › Chat).
+    pub(crate) link_previews: HashMap<String, crate::ui::link_previews::LinkPreviewState>,
+    /// The search panel under the title-bar field, and its selected row.
+    pub(crate) spotlight_open: bool,
+    pub(crate) spotlight_selected: usize,
+    /// A press inside the panel: the field's blur must not close it.
+    pub(crate) spotlight_pointer: bool,
+    /// Conversations opened recently, newest first (this session).
+    pub(crate) recent_room_ids: Vec<String>,
     pub viewer_request: u64,
     pub reveal_image: Option<String>,
     pub image_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
+    /// The message holding each timeline's one tab stop (main, thread); None
+    /// follows the latest. See `ui::focus`.
+    pub message_cursor: [Option<String>; 2],
+    /// Whether focus is on that message or its controls, refreshed each frame.
+    pub message_cursor_focused: [bool; 2],
+    /// Containers F6 moves between; they are never tab stops themselves.
+    pub sidebar_area: FocusHandle,
+    pub timeline_area: FocusHandle,
+    pub thread_area: FocusHandle,
+    pub sidebar_scroll: ScrollHandle,
+    /// Scroll the sidebar to the Archive on the next frame.
+    pub(super) reveal_archive: bool,
     pub invite_pending: HashSet<String>,
     pub profile: Option<ProfilePage>,
     /// Room details panel; the profile view replaces it while open.
@@ -305,6 +518,8 @@ pub(super) struct MatrixApp {
     selection_task: Option<Task<()>>,
     /// The message being edited in a composer, if any.
     pub edit_session: Option<crate::ui::editing::EditSession>,
+    /// The message the main composer's next send replies to.
+    pub reply_to: Option<crate::ui::replying::ReplyDraft>,
     /// A draft to put back into a composer once a window is available.
     pub edit_restore: Option<(Entity<gpui_kit::component::input::TextareaState>, String)>,
     /// Image message IDs rendered this frame: [main timeline, open thread].
@@ -316,9 +531,48 @@ pub(super) struct MatrixApp {
     /// Selections queued but not yet applied by the backend.
     selection_pending: u32,
     /// Last logged (room matched, timeline ready, selections pending).
-    selection_trace: Option<(bool, bool, u32)>,
+    selection_trace: Option<(bool, bool, u32, usize, bool)>,
     /// One video view per shown call track, keyed by track ID.
     pub(super) call_tiles: HashMap<String, Entity<crate::ui::calls::VideoTile>>,
+    /// What the user chose to show large in the call; None shows the grid.
+    pub(super) call_focus: Option<crate::ui::call_layout::CallFocus>,
+    /// Debounced "follow the speaker" pick, used when the preference is on.
+    /// The in-app screen/window chooser, open on this tab. Only where the OS has
+    /// no picker of its own (X11, Windows).
+    pub(super) screen_picker: Option<twayblade_core::calls::SourceKind>,
+    /// GPU images of the chooser's stills, kept while their sources are listed
+    /// and released when the list changes or the chooser closes.
+    pub(super) screen_stills: std::cell::RefCell<Vec<crate::ui::calls::ScreenStill>>,
+    pub(super) call_follow: crate::ui::call_layout::SpeakerFollow,
+    /// Wakes the view when the follow pick may change.
+    pub(super) call_follow_timer: Option<Task<()>>,
+    /// The call fills the window (set together with window full screen).
+    pub(super) call_full_screen: bool,
+    /// The window has been seen full screen since the call asked for it.
+    pub(super) call_full_screen_entered: bool,
+    /// Pointer activity in full screen, for hiding the floating controls.
+    pub(super) call_controls: crate::ui::call_layout::ControlsVisibility,
+    pub(super) call_controls_timer: Option<Task<()>>,
+    /// The pointer or focus is on the full-screen controls.
+    pub(super) call_controls_pinned: bool,
+    /// The room row under the pointer and the one it just left, so only
+    /// those two animate their hover fill.
+    pub(super) hovered_room: Option<String>,
+    pub(super) unhovered_room: Option<String>,
+    /// One volume slider per remote participant, by participant ID.
+    pub(super) call_volume: HashMap<
+        String,
+        (
+            Entity<gpui_kit::component::slider::SliderState>,
+            Subscription,
+        ),
+    >,
+    /// When a volume was last sent, so dragging doesn't flood the queue.
+    pub(super) call_volume_sent: Option<std::time::Instant>,
+    /// The measured size of the call stage, for fitting the camera grid.
+    pub(super) call_stage_size: std::rc::Rc<std::cell::Cell<gpui_kit::gpui::Size<Pixels>>>,
+    /// Participant IDs whose tile menu is open.
+    pub(super) call_menu: Option<String>,
     /// Repaints once a second during a call for its duration.
     pub(super) call_clock: Option<Task<()>>,
     /// Plays while an incoming call rings; dropping it stops the sound.
@@ -377,9 +631,23 @@ impl MatrixApp {
             &search,
             window,
             |this, _, event: &InputEvent, window, cx| {
-                // Typing filters conversations; Return searches messages.
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.run_message_search(window, cx);
+                // Focus opens the search panel; typing filters it (and the
+                // sidebar); Return opens the selected row.
+                match event {
+                    InputEvent::Focus => {
+                        this.spotlight_open = true;
+                        this.spotlight_selected = 0;
+                    }
+                    InputEvent::Change => {
+                        this.spotlight_open = true;
+                        this.spotlight_selected = 0;
+                    }
+                    InputEvent::Blur => {
+                        if !this.spotlight_pointer {
+                            this.spotlight_open = false;
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => this.spotlight_enter(window, cx),
                 }
                 cx.notify()
             },
@@ -419,6 +687,11 @@ impl MatrixApp {
         }));
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             this.notification_window_active = window.is_window_active();
+            tracing::info!(
+                name: "ui_window_active",
+                active = this.notification_window_active,
+                rooms = this.snapshot.rooms.len()
+            );
             this.notification_config();
             cx.notify();
         }));
@@ -539,9 +812,19 @@ impl MatrixApp {
             notification_sample: false,
             notification_window_active: window.is_window_active(),
             last_notification_click: 0,
+            pending_activation: None,
             notification_thread: None,
             notification_keyword: cx.new(|cx| InputState::new(window, cx).placeholder("Keyword")),
             account_edit_busy: false,
+            hovered_message: None,
+            swipe: Default::default(),
+            voice_recorder: None,
+            voice_starting: false,
+            voice_playback: None,
+            voice_loading: None,
+            voice_ticking: false,
+            media_cache_size: None,
+            media_cache_busy: false,
             navigation: Navigation {
                 selected_space: (preview && !home).then(|| "design".into()),
                 selected_room: preview.then(|| snapshot.selected_room.clone()),
@@ -553,24 +836,42 @@ impl MatrixApp {
             username,
             password,
             search,
+            selection_bar: cx
+                .new(|cx| crate::ui::selection_bar::SelectionBar::new(composer.clone(), cx)),
+            thread_selection_bar: cx
+                .new(|cx| crate::ui::selection_bar::SelectionBar::new(composer.clone(), cx)),
             composer,
             composers: HashMap::new(),
             scroller,
             focus: cx.focus_handle(),
             options: None,
+            choosing_server: false,
+            last_login_options: None,
             status: String::new(),
             busy: !preview,
+            adding_account: false,
+            add_account_focus: cx.focus_handle(),
+            notifications_open: false,
+            activity_previews_key: Vec::new(),
+            notifications_closed_at: None,
+            notifications_focus: cx.focus_handle(),
             sidebar_open: true,
             history_back: Vec::new(),
             history_forward: Vec::new(),
             navigating_history: false,
-            collapsed_sections: Default::default(),
+            account_rooms: HashMap::new(),
+            restore_room: None,
+            pending_history_thread: None,
+            expanded_subspaces: HashSet::new(),
+            // Archived conversations stay out of the way until asked for.
+            collapsed_sections: ["archive"].into_iter().collect(),
             info_tab: InfoTab::About,
             composer_placeholder: "Message".into(),
             gallery_requested: String::new(),
             search_open: false,
             search_all_rooms: true,
             search_has_file: false,
+            search_sender: None,
             revealed_event: None,
             presence_observed: Vec::new(),
             member_confirm: None,
@@ -578,22 +879,21 @@ impl MatrixApp {
             latest_cache: Default::default(),
             avatars: Default::default(),
             own_avatar: None,
+            own_name: None,
             window_drag: false,
             security_notice_dismissed: false,
             oauth_cancel: None,
             confirm_session_reset: false,
             emoji_picker: None,
+            emoji_dismissed: None,
             emoji_search,
             emoji_preferences: if preview {
                 Default::default()
             } else {
                 crate::ui::emoji::Preferences::load()
             },
-            attachment_drafts: Vec::new(),
-            attachment_pending: 0,
-            attachment_next_id: 0,
+            attachments: Default::default(),
             attachment_sample: false,
-            attachment_request: 0,
             security_open: false,
             security_restore: false,
             security_reset_confirmation: false,
@@ -625,9 +925,26 @@ impl MatrixApp {
             reorder_tip_hidden: false,
             directory_action_request: 0,
             viewer: None,
+            avatar_viewer: None,
+            explore_server: None,
+            mention_completion: None,
+            link_previews: HashMap::new(),
+            mentions: HashMap::new(),
+            thread_mentions: Vec::new(),
+            spotlight_open: false,
+            spotlight_selected: 0,
+            spotlight_pointer: false,
+            recent_room_ids: Vec::new(),
             viewer_request: 0,
             reveal_image: None,
             image_focus: std::cell::RefCell::new(HashMap::new()),
+            message_cursor: [None, None],
+            message_cursor_focused: [false, false],
+            sidebar_area: cx.focus_handle(),
+            timeline_area: cx.focus_handle(),
+            thread_area: cx.focus_handle(),
+            sidebar_scroll: ScrollHandle::new(),
+            reveal_archive: false,
             invite_pending: HashSet::new(),
             profile: None,
             details_open: false,
@@ -638,6 +955,7 @@ impl MatrixApp {
             _subscriptions: subscriptions,
             selection_task: None,
             edit_session: None,
+            reply_to: None,
             edit_restore: None,
             visible_images: Default::default(),
             visible_flush: Default::default(),
@@ -646,6 +964,22 @@ impl MatrixApp {
             selection_pending: 0,
             selection_trace: None,
             call_tiles: HashMap::new(),
+            call_focus: None,
+            screen_picker: None,
+            screen_stills: Default::default(),
+            call_follow: Default::default(),
+            call_follow_timer: None,
+            call_full_screen: false,
+            call_full_screen_entered: false,
+            call_controls: Default::default(),
+            call_controls_timer: None,
+            call_controls_pinned: false,
+            hovered_room: None,
+            unhovered_room: None,
+            call_volume: HashMap::new(),
+            call_volume_sent: None,
+            call_stage_size: Default::default(),
+            call_menu: None,
             call_clock: None,
             ringtone: None,
             call_screen_focus: None,
@@ -681,6 +1015,7 @@ impl MatrixApp {
                     Ok((snapshot, backend)) => {
                         this.backend = Some(backend.clone());
                         this.notification_config();
+                        this.apply_media_preferences(window, cx);
                         this.status = if snapshot.user_id.is_empty() {
                             "Sign in to your homeserver.".into()
                         } else {
@@ -691,16 +1026,76 @@ impl MatrixApp {
                         // Deliver anything published since `snapshot()`; stale revisions are ignored.
                         updates.mark_changed();
                         cx.spawn_in(window, async move |view, cx| {
-                            // Wakes only on a published change; ends with the view or backend.
-                            while updates.changed().await.is_ok() {
-                                let snapshot = updates.borrow_and_update().clone();
-                                if view
-                                    .update_in(cx, |this, window, cx| {
-                                        this.apply(snapshot, window, cx)
+                            // Wakes only on a published change. This loop is the only way the
+                            // window learns anything, so it must not end on a one-off failure:
+                            // a single failed update (for instance while the window changes
+                            // state) used to end it for good, leaving the UI frozen on its last
+                            // snapshot while the backend kept working. It now ends only with the
+                            // view or the backend, and retries the latest snapshot otherwise.
+                            let mut failures = 0u32;
+                            'wake: while updates.changed().await.is_ok() {
+                                loop {
+                                    let snapshot = updates.borrow_and_update().clone();
+                                    if view
+                                        .update_in(cx, |this, window, cx| {
+                                            this.apply(snapshot, window, cx)
+                                        })
+                                        .is_ok()
+                                    {
+                                        failures = 0;
+                                        continue 'wake;
+                                    }
+                                    if view.upgrade().is_none() {
+                                        tracing::info!(name: "ui_updates_loop_end_view_gone", failures);
+                                        return;
+                                    }
+                                    failures = failures.saturating_add(1);
+                                    // About ten seconds of trying, then stop rather than spin.
+                                    if failures > 200 {
+                                        tracing::warn!(name: "ui_updates_loop_end_gave_up", failures);
+                                        return;
+                                    }
+                                    tracing::warn!(name: "ui_snapshot_apply_retry", failures);
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(50))
+                                        .await;
+                                }
+                            }
+                            tracing::warn!(name: "ui_updates_loop_end_backend_closed", failures);
+                        })
+                        .detach();
+                        // Safety net: if the backend has published something this
+                        // window has not applied for a while (a dead loop, a missed
+                        // wake-up), apply the latest directly instead of staying frozen.
+                        let watched = backend.clone();
+                        cx.spawn_in(window, async move |view, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(1))
+                                    .await;
+                                let behind = view
+                                    .update_in(cx, |this, _, _| {
+                                        watched.revision() > this.snapshot.revision
                                     })
-                                    .is_err()
-                                {
-                                    break;
+                                    .ok();
+                                match behind {
+                                    None => return,
+                                    Some(false) => continue,
+                                    Some(true) => {}
+                                }
+                                // Give the normal path a moment before stepping in.
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(500))
+                                    .await;
+                                let latest = watched.snapshot();
+                                let pulled = view.update_in(cx, |this, window, cx| {
+                                    if latest.revision > this.snapshot.revision {
+                                        tracing::warn!(name: "ui_snapshot_pulled", revision = latest.revision);
+                                        this.apply(latest, window, cx);
+                                    }
+                                });
+                                if pulled.is_err() && view.upgrade().is_none() {
+                                    return;
                                 }
                             }
                         })
@@ -746,6 +1141,7 @@ impl MatrixApp {
         }
         if self.snapshot.session_state != snapshot.session_state {
             self.options = None;
+            self.last_login_options = None;
             self.status.clear();
             self.confirm_session_reset = false;
         }
@@ -754,18 +1150,34 @@ impl MatrixApp {
             || self.snapshot.account_instance != snapshot.account_instance
         {
             self.notification_thread = None;
+            self.pending_history_thread = None;
+            self.history_back.clear();
+            self.history_forward.clear();
+            self.last_login_options = None;
+            self.search_open = false;
             self.own_avatar = None;
+            self.own_name = None;
+            self.link_previews.clear();
             if !snapshot.user_id.is_empty()
                 && let Some(backend) = self.backend.clone()
             {
                 let account = snapshot.account_instance;
+                let user = snapshot.user_id.clone();
                 cx.spawn(async move |this, cx| {
-                    let url = cx
-                        .background_spawn(async move { backend.own_avatar_url() })
+                    let (url, name) = cx
+                        .background_spawn(async move {
+                            let name = backend
+                                .profile(user, None)
+                                .ok()
+                                .map(|profile| profile.display_name)
+                                .filter(|name| !name.is_empty());
+                            (backend.own_avatar_url(), name)
+                        })
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         if this.snapshot.account_instance == account {
                             this.own_avatar = url;
+                            this.own_name = name;
                             cx.notify();
                         }
                     });
@@ -788,8 +1200,27 @@ impl MatrixApp {
             self.security_input = cx.new(|cx| InputState::new(window, cx).masked(true));
             // Status from sign-in or a previous account must not enter this workspace.
             self.status.clear();
+            self.adding_account = false;
+            self.options = None;
+            self.choosing_server = false;
             self.reset_pagination();
+            if !self.snapshot.user_id.is_empty()
+                && let Some(room) = self.navigation.selected_room.clone()
+            {
+                self.account_rooms.insert(
+                    self.snapshot.user_id.clone(),
+                    (self.navigation.selected_space.clone(), room),
+                );
+            }
+            self.restore_room = self.account_rooms.get(&snapshot.user_id).cloned();
+            tracing::info!(
+                name: "ui_account_changed",
+                rooms = snapshot.rooms.len(),
+                pending = u64::from(self.pending_activation.is_some()),
+                ready = self.restore_room.is_some()
+            );
             self.navigation = Navigation::default();
+            self.expanded_subspaces.clear();
             self.composers.clear();
             self.thread = None;
             self.thread_drafts.clear();
@@ -808,6 +1239,21 @@ impl MatrixApp {
             self.close_profile(cx);
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        if self.navigation.selected_room.is_none()
+            && let Some((space, room)) = self
+                .restore_room
+                .take_if(|(_, room)| snapshot.rooms.iter().any(|listed| &listed.id == room))
+        {
+            // The account we switched back to lists its last room again.
+            self.navigation.selected_space =
+                space.filter(|space| snapshot.spaces.iter().any(|listed| &listed.id == space));
+            cx.defer_in(window, move |this, window, cx| {
+                // A notification or click may have chosen a room meanwhile.
+                if this.navigation.selected_room.is_none() {
+                    this.select_room_target(room, None, window, cx)
+                }
+            });
         }
         if self.navigation.reconcile(&snapshot) {
             self.queue_selection(None, window, cx);
@@ -909,30 +1355,38 @@ impl MatrixApp {
                 self.navigation.selected_room.as_deref() == Some(&self.snapshot.selected_room),
                 self.snapshot.timeline_ready,
                 self.selection_pending,
+                self.snapshot.rooms.len(),
+                self.snapshot.messages.is_empty(),
             )
         });
         if shown != self.selection_trace {
             self.selection_trace = shown;
-            if let Some((matched, ready, pending)) = shown {
+            if let Some((matched, ready, pending, rooms, empty)) = shown {
                 tracing::info!(
                     name: "ui_room_state",
                     matched,
                     ready,
                     pending,
+                    rooms,
+                    empty,
                     revision = self.snapshot.revision
                 );
             }
         }
         self.sync_edit(window, cx);
         self.notification_config();
+        self.sync_activity_previews();
         if let Some((serial, target)) = self.snapshot.notification_click.clone()
             && serial != self.last_notification_click
         {
             self.last_notification_click = serial;
             self.activate_notification(target, window, cx);
         }
+        self.resolve_pending_activation(window, cx);
         self.open_pending_notification_thread(window, cx);
+        self.open_pending_history_thread(window, cx);
         self.refresh_viewer(window, cx);
+        self.request_link_previews(window, cx);
         cx.notify();
     }
 
@@ -956,6 +1410,7 @@ impl MatrixApp {
                             state.set_value(this.snapshot.user_id.clone(), window, cx)
                         });
                         this.options = Some(options);
+                        this.last_login_options = None;
                         this.status.clear();
                     }
                     Err(error) => this.status = error.to_string(),
@@ -971,6 +1426,7 @@ impl MatrixApp {
         if self.preview {
             self.snapshot = Snapshot::default();
             self.options = None;
+            self.last_login_options = None;
             self.confirm_session_reset = false;
             self.status = "Sample data · Local session removed.".into();
             cx.notify();
@@ -987,6 +1443,7 @@ impl MatrixApp {
                     this.status = error.to_string();
                 } else {
                     this.options = None;
+                    this.last_login_options = None;
                     this.confirm_session_reset = false;
                     this.status.clear();
                 }
@@ -1019,6 +1476,7 @@ impl MatrixApp {
                         }
                         .into();
                         this.options = Some(options);
+                        this.last_login_options = None;
                     }
                     Err(error) => this.status = error.to_string(),
                 }
@@ -1061,7 +1519,8 @@ impl MatrixApp {
         let (cancel, receiver) = tokio::sync::watch::channel(false);
         self.oauth_cancel = Some(cancel);
         let address = self.homeserver.read(cx).value().to_string();
-        self.job(window, cx, move |backend| backend.begin_oauth(address, sso, provider), move |this, result, window, cx| {
+        let add = self.adding_account;
+        self.job(window, cx, move |backend| backend.begin_oauth(address, sso, provider, add), move |this, result, window, cx| {
             match result {
                 Ok(url) => {
                     // Never retain the authorization URL in a snapshot or diagnostics.
@@ -1117,10 +1576,11 @@ impl MatrixApp {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.busy = true;
         self.status = "Signing in…".into();
+        let add = self.adding_account;
         self.job(
             window,
             cx,
-            move |backend| backend.login(address, username, password),
+            move |backend| backend.login(address, username, password, add),
             |this, result, _, _| {
                 this.busy = false;
                 if let Err(error) = result {
@@ -1137,18 +1597,88 @@ impl MatrixApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let before = self.current_nav_page();
+        self.pending_history_thread = None;
         self.management = None;
         self.navigation.selected_space = id;
         self.search
             .update(cx, |state, cx| state.set_value("", window, cx));
         if self.navigation.reconcile(&self.snapshot) {
+            self.close_thread(cx);
+            self.close_profile(cx);
+            self.emoji_picker = None;
+            self.end_edit(window, cx);
+            self.clear_attachment();
+            self.snapshot.timeline_ready = false;
+            self.latest_visible = None;
             self.reset_pagination();
             self.groups.clear();
             self.snapshot.messages.clear();
             self.scroller.update(cx, |state, cx| state.reset(0, cx));
             self.queue_selection(None, window, cx);
         }
+        self.record_history(before);
         cx.notify();
+    }
+
+    /// The avatar menu's Archive: Home lists every archived conversation.
+    pub(crate) fn show_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.navigation.selected_space.is_some() {
+            self.select_space(None, window, cx);
+        }
+        self.collapsed_sections.remove("archive");
+        self.reveal_archive = true;
+        // Keyboard and VoiceOver users land in the Archive too; the menu leaves
+        // focus where its item moved it.
+        let first = self
+            .snapshot
+            .rooms
+            .iter()
+            .find(|room| {
+                room.archived
+                    && !room.is_space
+                    && self.navigation.room_visible(&room.id, &self.snapshot)
+            })
+            .map(|room| room.id.clone());
+        if let Some(room) = first
+            && self.search.read(cx).value().is_empty()
+        {
+            let handle = self.room_focus(&room, cx);
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens a notification from another account once the switch has landed
+    /// and its room is listed; forgets it if the switch ended elsewhere.
+    pub(crate) fn resolve_pending_activation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.pending_activation.take() else {
+            return;
+        };
+        let here = target.account == self.snapshot.account_instance;
+        let listed = self
+            .snapshot
+            .rooms
+            .iter()
+            .any(|room| room.id == target.room);
+        tracing::info!(
+            name: "ui_activation_resolve",
+            matched = here,
+            ready = listed,
+            active = self.busy,
+            rooms = self.snapshot.rooms.len()
+        );
+        // Spaces decide where the room is shown; wait for them as well.
+        if here && listed && self.snapshot.spaces_loaded {
+            self.activate_notification(target, window, cx);
+        } else if here || self.busy {
+            // Still switching, or its rooms are still loading.
+            self.pending_activation = Some(target);
+        }
     }
 
     pub(super) fn activate_notification(
@@ -1157,22 +1687,72 @@ impl MatrixApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if target.account != self.snapshot.account_instance
-            || !self
+        if target.account != self.snapshot.account_instance {
+            // Another signed-in account: switch to it, then open the room.
+            let found = self
                 .snapshot
-                .rooms
+                .accounts
                 .iter()
-                .any(|room| room.id == target.room)
+                .find(|account| !account.active && account.instance == target.account)
+                .map(|account| account.id.clone());
+            tracing::info!(
+                name: "ui_notification_other_account",
+                matched = found.is_some(),
+                active = self.busy,
+            );
+            if let Some(id) = found {
+                self.pending_activation = Some(target);
+                cx.activate(true);
+                window.activate_window();
+                self.switch_account(id, window, cx);
+            }
+            return;
+        }
+        if !self
+            .snapshot
+            .rooms
+            .iter()
+            .any(|room| room.id == target.room)
         {
             return;
         }
+        if !self.snapshot.spaces_loaded {
+            // Until spaces load, Home lists nothing and the room would be
+            // dropped again; open it once they are in.
+            self.pending_activation = Some(target);
+            return;
+        }
+        let before = self.current_nav_page();
+        self.pending_history_thread = None;
+        self.management = None;
+        self.search_open = false;
+        // Open the room where the sidebar lists it: Home, or its space. In
+        // Home a room inside a space is not shown and would be closed again.
         self.navigation.selected_space = None;
-        self.select_room(target.room.clone(), window, cx);
+        if !self.navigation.room_visible(&target.room, &self.snapshot) {
+            self.navigation.selected_space = self
+                .snapshot
+                .spaces
+                .iter()
+                .find(|space| space.room_ids.contains(target.room.as_str()))
+                .map(|space| space.id.clone());
+        }
+        if let Some(backend) = &self.backend
+            && self
+                .snapshot
+                .missed_calls
+                .iter()
+                .any(|call| call.room == target.room)
+        {
+            backend.clear_missed_calls(Some(&target.room));
+        }
+        self.select_room_inner(target.room.clone(), None, false, window, cx);
         cx.activate(true);
         window.activate_window();
         self.notification_sample = false;
         self.notification_thread = target.thread.map(|root| (target.room, root));
         self.open_pending_notification_thread(window, cx);
+        self.record_history(before);
         cx.notify();
     }
 
@@ -1191,7 +1771,40 @@ impl MatrixApp {
         self.open_thread_event(root, window, cx);
     }
 
+    fn open_pending_history_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((room, _)) = &self.pending_history_thread else {
+            return;
+        };
+        if self.navigation.selected_room.as_ref() != Some(room)
+            || self.management.is_some()
+            || self.search_open
+            || self.profile.is_some()
+        {
+            self.pending_history_thread = None;
+            return;
+        }
+        if self.snapshot.selected_room != *room || !self.snapshot.timeline_ready {
+            return;
+        }
+        let (_, root) = self
+            .pending_history_thread
+            .take()
+            .expect("pending history thread");
+        self.open_thread_event_inner(root, false, window, cx);
+    }
+
     pub fn select_room(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_recent_room(&id);
+        // Opening the room answers its missed calls.
+        if let Some(backend) = &self.backend
+            && self
+                .snapshot
+                .missed_calls
+                .iter()
+                .any(|call| call.room == id)
+        {
+            backend.clear_missed_calls(Some(&id));
+        }
         self.select_room_target(id, None, window, cx);
     }
     fn select_room_target(
@@ -1201,7 +1814,28 @@ impl MatrixApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.management = None;
+        self.select_room_inner(id, event, true, window, cx);
+    }
+    fn select_room_inner(
+        &mut self,
+        id: String,
+        event: Option<String>,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.current_nav_page();
+        let had_management = self.management.take().is_some();
+        self.navigation.route_room(&id, &self.snapshot);
+        // Search, notifications and history must reveal the selected room even
+        // when its containing disclosure was previously closed.
+        for space in &self.snapshot.spaces {
+            if space.room_ids.contains(&id) {
+                self.expanded_subspaces.insert(space.id.clone());
+            }
+        }
+        // Choosing a room supersedes reopening the account's last one.
+        self.restore_room = None;
         cx.notify();
         if event.is_none() && self.navigation.selected_room.as_ref() == Some(&id) {
             // Selecting the open room again retries it when it isn't loaded or
@@ -1209,23 +1843,33 @@ impl MatrixApp {
             if !self.preview && !self.timeline_loading_for(&id) {
                 self.queue_selection(Some(id), window, cx);
             }
+            if record_history && had_management {
+                self.record_history(before);
+            }
             return;
         }
+        let navigating_history = std::mem::take(&mut self.navigating_history);
+        if !navigating_history {
+            self.pending_history_thread = None;
+            if self.snapshot.spaces_loaded
+                && !self.navigation.room_visible(&id, &self.snapshot)
+                && self.snapshot.rooms.iter().any(|room| room.id == id)
+            {
+                self.navigation.selected_space = self
+                    .snapshot
+                    .spaces
+                    .iter()
+                    .find(|space| space.room_ids.contains(&id))
+                    .map(|space| space.id.clone());
+            }
+        }
+        self.close_profile(cx);
         self.emoji_picker = None;
         // A block draft belongs to the channel it was started in.
         self.block_editor = None;
         self.end_edit(window, cx);
         self.clear_attachment();
         self.reset_pagination();
-        if !std::mem::take(&mut self.navigating_history) {
-            if let Some(previous) = self.navigation.selected_room.clone() {
-                self.history_back.push(previous);
-                if self.history_back.len() > 100 {
-                    self.history_back.remove(0);
-                }
-            }
-            self.history_forward.clear();
-        }
         self.navigation.selected_room = Some(id.clone());
         self.notification_config();
         self.groups.clear();
@@ -1256,10 +1900,14 @@ impl MatrixApp {
             }
         }
         self.queue_selection_focus(Some(id), event, window, cx);
+        if record_history && !navigating_history {
+            self.record_history(before);
+        }
         cx.notify();
     }
 
     fn activate_composer(&mut self, room: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.mention_completion = None;
         if let Some((state, _)) = self.composers.get(&room) {
             self.composer = state.clone();
             return;
@@ -1284,7 +1932,14 @@ impl MatrixApp {
             move |this, state, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => {
+                        let text = state.read(cx).value().to_string();
+                        this.edit_text_changed(false, &text);
                         this.update_emoji_completion(
+                            state.read(cx).value().to_string(),
+                            state.read(cx).cursor(),
+                        );
+                        this.update_mention_completion(
+                            false,
                             state.read(cx).value().to_string(),
                             state.read(cx).cursor(),
                         );
@@ -1355,7 +2010,11 @@ impl MatrixApp {
         };
         let previous = self.selection_task.take();
         self.selection_pending += 1;
-        tracing::info!(name: "ui_selection_queued", pending = self.selection_pending);
+        tracing::info!(
+            name: "ui_selection_queued",
+            pending = self.selection_pending,
+            empty = room.is_none()
+        );
         self.selection_task = Some(cx.spawn_in(window, async move |view, cx| {
             if let Some(previous) = previous {
                 previous.await;
@@ -1402,8 +2061,8 @@ impl MatrixApp {
         let body = self.composer.read(cx).value().to_string();
         let has_text = !body.trim().is_empty();
         // Wait for every stacked attachment so none is left behind.
-        if (!has_text && self.attachment_drafts.is_empty())
-            || self.attachment_pending > 0
+        if (!has_text && self.attachments.drafts.is_empty())
+            || self.attachments.pending > 0
             || self.sending.contains(&room)
         {
             return;
@@ -1416,8 +2075,15 @@ impl MatrixApp {
         let instance = self.snapshot.account_instance;
         let sent_body = has_text.then(|| body.clone());
         let sent_room = room.clone();
-        let staged = std::mem::take(&mut self.attachment_drafts);
-        let attachment_request = self.attachment_request;
+        // A reply goes with the text; attachments alone are not replies.
+        let reply = has_text
+            .then(|| self.open_reply().map(|reply| reply.event_id.clone()))
+            .flatten();
+        let sent_reply = reply.clone();
+        let sent_mentions = self.take_mentions(false);
+        self.mention_completion = None;
+        let staged = std::mem::take(&mut self.attachments.drafts);
+        let attachment_request = self.attachments.request;
         self.job(
             window,
             cx,
@@ -1432,7 +2098,7 @@ impl MatrixApp {
                     }
                 }
                 let result = match sent_body {
-                    Some(text) => backend.send_text(sent_room, text),
+                    Some(text) => backend.send_text(sent_room, text, sent_reply, sent_mentions),
                     None => Ok(()),
                 };
                 (result, Vec::new())
@@ -1444,16 +2110,21 @@ impl MatrixApp {
                 this.sending.remove(&room);
                 // Put unsent attachments back while the same conversation is open.
                 if !unsent.is_empty()
-                    && this.attachment_request == attachment_request
+                    && this.attachments.request == attachment_request
                     && this.navigation.selected_room.as_ref() == Some(&room)
                 {
                     let mut restored = unsent;
-                    restored.append(&mut this.attachment_drafts);
-                    this.attachment_drafts = restored;
+                    restored.append(&mut this.attachments.drafts);
+                    this.attachments.drafts = restored;
                 }
                 match result {
                     Ok(()) if !has_text => {}
                     Ok(()) => {
+                        if reply.is_some()
+                            && this.reply_to.as_ref().map(|r| &r.event_id) == reply.as_ref()
+                        {
+                            this.reply_to = None;
+                        }
                         if let Some((state, _)) = this.composers.get(&room)
                             && state.read(cx).value().as_str() == body
                         {
@@ -1616,7 +2287,6 @@ impl MatrixApp {
                 match result {
                     Ok(true) => {
                         this.pagination_exhausted = true;
-                        this.status = "Beginning of conversation".into();
                     }
                     Ok(false) => {}
                     Err(error) => this.status = error.to_string(),
@@ -1641,7 +2311,21 @@ impl MatrixApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_profile_inner(id, name, true, window, cx);
+    }
+
+    pub(super) fn open_profile_inner(
+        &mut self,
+        id: String,
+        name: String,
+        record_history: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.current_nav_page();
+        self.pending_history_thread = None;
         self.management = None;
+        self.search_open = false;
         self.close_thread(cx);
         self.profile_request = self.profile_request.wrapping_add(1);
         let request = self.profile_request;
@@ -1652,6 +2336,9 @@ impl MatrixApp {
             loading: !self.preview,
             error: String::new(),
         });
+        if record_history {
+            self.record_history(before);
+        }
         if self.preview {
             cx.notify();
             return;
@@ -1677,49 +2364,207 @@ impl MatrixApp {
         cx.notify();
     }
 
-    pub fn toggle_details(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.thread.is_some() {
             self.close_thread(cx);
             self.details_open = true;
-            cx.notify();
-            return;
-        }
-        if self.profile.is_some() {
+        } else if self.profile.is_some() {
             self.close_profile(cx);
             self.details_open = true;
         } else {
             self.details_open = !self.details_open;
         }
+        if !self.details_open {
+            self.restore_focus(window, cx);
+        }
         cx.notify();
     }
 
-    /// Escape: close the profile first, then the details panel.
-    pub fn dismiss_panel(&mut self, cx: &mut Context<Self>) {
-        if self.management.is_some() {
-            self.management = None;
+    pub(super) fn close_management_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut page) = self.management.take() else {
+            return;
+        };
+        if let Some(behind) = page.behind.take() {
+            self.management = Some(*behind);
             cx.notify();
+            return;
+        }
+        if !page.kind.is_dialog() {
+            self.prune_dismissed_panel(true);
+        }
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
+    fn prune_dismissed_panel(&mut self, dismissed_management: bool) {
+        let current = self.current_nav_page();
+        let NavPage::Workspace {
+            space: cur_space,
+            room: cur_room,
+            panel: None,
+        } = &current
+        else {
+            while self.history_back.last() == Some(&current) {
+                self.history_back.pop();
+            }
+            return;
+        };
+        while let Some(last) = self.history_back.last() {
+            let prune = if last == &current {
+                true
+            } else if dismissed_management {
+                matches!(
+                    last,
+                    NavPage::Directory { space, room, .. } | NavPage::Leave { space, room, .. }
+                        if space == cur_space && room == cur_room
+                )
+            } else {
+                matches!(
+                    last,
+                    NavPage::Workspace {
+                        space,
+                        room,
+                        panel: Some(_),
+                    } if space == cur_space && room == cur_room
+                )
+            };
+            if prune {
+                self.history_back.pop();
+            } else {
+                break;
+            }
+        }
+        while self.history_forward.last() == Some(&current) {
+            self.history_forward.pop();
+        }
+    }
+
+    /// Escape: close the profile first, then the details panel. Focus goes
+    /// back to where typing continues, since the closed panel held it.
+    pub fn dismiss_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.management.is_some() {
+            self.close_management_page(window, cx);
             return;
         }
         if self.search_open {
             self.search_open = false;
-            cx.notify();
-            return;
-        }
-        if self.thread.is_some() {
+            self.prune_dismissed_panel(false);
+        } else if self.thread.is_some() {
+            self.pending_history_thread = None;
             self.close_thread(cx);
-            return;
-        }
-        if self.profile.is_some() {
+            self.prune_dismissed_panel(false);
+        } else if self.profile.is_some() {
             self.close_profile(cx);
+            self.prune_dismissed_panel(false);
         } else if self.details_open {
             self.details_open = false;
-            cx.notify();
+        } else {
+            return;
+        }
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Whether the conversation, and so its composer, is on screen.
+    fn composer_shown(&self) -> bool {
+        !self.snapshot.user_id.is_empty()
+            && !self.call_fills_window()
+            && !self
+                .management
+                .as_ref()
+                .is_some_and(|page| !page.kind.is_dialog())
+            && self
+                .snapshot
+                .rooms
+                .iter()
+                .any(|room| self.navigation.selected_room.as_ref() == Some(&room.id))
+    }
+
+    /// Puts keyboard focus back after a panel or dialog closes: the open
+    /// thread's composer, else the conversation's, else the window itself so
+    /// shortcuts and Tab keep working. Without this focus stays on a handle
+    /// that is no longer drawn.
+    pub fn restore_focus(&self, window: &mut Window, cx: &mut App) {
+        if let Some(thread) = &self.thread {
+            thread
+                .composer
+                .update(cx, |state, cx| state.focus(window, cx));
+        } else if self.composer_shown() {
+            self.composer
+                .update(cx, |state, cx| state.focus(window, cx));
+        } else {
+            self.focus.focus(window, cx);
         }
     }
 
     pub fn close_profile(&mut self, cx: &mut Context<Self>) {
         self.profile_request = self.profile_request.wrapping_add(1);
         self.profile = None;
+        cx.notify();
+    }
+
+    /// Add Account…: the sign-in flow as a sheet, starting at the server step.
+    pub fn begin_add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.adding_account = true;
+        self.options = None;
+        self.last_login_options = None;
+        self.choosing_server = true;
+        self.status.clear();
+        for input in [&self.homeserver, &self.username, &self.password] {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.homeserver
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Cancel in the Add Account sheet; the open account is untouched.
+    pub fn cancel_add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.adding_account = false;
+        self.options = None;
+        self.last_login_options = None;
+        self.choosing_server = false;
+        self.status.clear();
+        self.password
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn switch_account(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.preview
+            || self
+                .snapshot
+                .accounts
+                .iter()
+                .any(|account| account.active && account.id == id)
+        {
+            return;
+        }
+        self.busy = true;
+        self.status = "Switching account…".into();
+        self.job(
+            window,
+            cx,
+            move |backend| backend.switch_account(id),
+            |this, result, _, _| {
+                this.busy = false;
+                match result {
+                    Ok(()) => this.status.clear(),
+                    Err(error) => {
+                        this.pending_activation = None;
+                        this.status = error.to_string();
+                    }
+                }
+            },
+        );
         cx.notify();
     }
 
@@ -1815,13 +2660,365 @@ pub(super) enum InfoTab {
 }
 
 impl MatrixApp {
-    /// ⌘[ / ⌘]: move through visited rooms, skipping rooms that no longer exist.
+    pub(super) fn current_nav_page(&self) -> NavPage {
+        use crate::ui::spaces::ManageKind;
+        let space = self.navigation.selected_space.clone();
+        let room = self.navigation.selected_room.clone();
+        if let Some(page) = &self.management {
+            match &page.kind {
+                ManageKind::Directory(directory_space) => {
+                    return NavPage::Directory {
+                        space,
+                        room,
+                        directory_space: directory_space.clone(),
+                    };
+                }
+                ManageKind::Leave(leave_space) => {
+                    return NavPage::Leave {
+                        space,
+                        room,
+                        leave_space: leave_space.clone(),
+                    };
+                }
+                ManageKind::Create
+                | ManageKind::Dm
+                | ManageKind::JoinSpace
+                | ManageKind::InviteMember(_)
+                | ManageKind::LeaveRoom(_)
+                | ManageKind::InviteContact
+                | ManageKind::SignOut
+                | ManageKind::StatusMessage
+                | ManageKind::CreatePoll(_)
+                | ManageKind::Stickers(_)
+                | ManageKind::Explore
+                | ManageKind::CreateSpace => {}
+            }
+        }
+        let panel = if self.search_open {
+            Some(NavPanel::Search)
+        } else if let Some(thread) = &self.thread {
+            Some(NavPanel::Thread {
+                room: thread.room.clone(),
+                root_event: thread
+                    .root
+                    .event_id
+                    .clone()
+                    .unwrap_or_else(|| thread.root.id.clone()),
+            })
+        } else if let Some((pending_room, root_event)) = &self.pending_history_thread
+            && room.as_ref() == Some(pending_room)
+        {
+            Some(NavPanel::Thread {
+                room: pending_room.clone(),
+                root_event: root_event.clone(),
+            })
+        } else {
+            self.profile.as_ref().map(|profile| NavPanel::Profile {
+                id: profile.id.clone(),
+                name: profile.name.clone(),
+            })
+        };
+        NavPage::Workspace { space, room, panel }
+    }
+
+    pub(super) fn record_history(&mut self, before: NavPage) {
+        if self.navigating_history {
+            return;
+        }
+        let after = self.current_nav_page();
+        if before == after {
+            return;
+        }
+        if matches!(
+            (&before, &after),
+            (
+                NavPage::Workspace {
+                    room: None,
+                    panel: None,
+                    ..
+                },
+                NavPage::Workspace { room: Some(_), .. }
+            )
+        ) {
+            self.history_forward.clear();
+            return;
+        }
+        if self.history_back.last() != Some(&before) {
+            self.history_back.push(before);
+            if self.history_back.len() > 100 {
+                self.history_back.remove(0);
+            }
+        }
+        self.history_forward.clear();
+    }
+
+    fn workspace_target_valid(&self, space: Option<&str>, room: Option<&str>) -> bool {
+        if let Some(space_id) = space
+            && !self.snapshot.spaces.iter().any(|s| s.id == space_id)
+        {
+            return false;
+        }
+        if let Some(room_id) = room
+            && (!self.snapshot.rooms.iter().any(|r| r.id == room_id)
+                || (self.snapshot.spaces_loaded
+                    && !Navigation::room_visible_in(space, room_id, &self.snapshot)))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn nav_page_valid(&self, page: &NavPage) -> bool {
+        match page {
+            NavPage::Workspace { space, room, panel } => {
+                if !self.workspace_target_valid(space.as_deref(), room.as_deref()) {
+                    return false;
+                }
+                if let Some(NavPanel::Thread {
+                    room: thread_room, ..
+                }) = panel
+                    && room.as_ref() != Some(thread_room)
+                {
+                    return false;
+                }
+                true
+            }
+            NavPage::Directory { space, room, .. } => {
+                self.workspace_target_valid(space.as_deref(), room.as_deref())
+            }
+            NavPage::Leave {
+                space,
+                room,
+                leave_space,
+            } => {
+                self.snapshot.spaces.iter().any(|s| &s.id == leave_space)
+                    && self.workspace_target_valid(space.as_deref(), room.as_deref())
+            }
+        }
+    }
+
+    pub(super) fn can_navigate(&self, back: bool) -> bool {
+        let current = self.current_nav_page();
+        let stack = if back {
+            &self.history_back
+        } else {
+            &self.history_forward
+        };
+        stack
+            .iter()
+            .any(|page| *page != current && self.nav_page_valid(page))
+    }
+
+    fn restore_space_and_room(
+        &mut self,
+        space: Option<String>,
+        room: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigation.selected_space = space;
+        if let Some(room_id) = room {
+            if self.navigation.selected_room.as_ref() != Some(&room_id) {
+                self.navigating_history = true;
+                self.select_room_inner(room_id, None, false, window, cx);
+            } else if self.management.is_some() {
+                self.management = None;
+            }
+        } else {
+            let had_room = self.navigation.selected_room.take().is_some();
+            self.management = None;
+            self.close_thread(cx);
+            self.close_profile(cx);
+            if had_room {
+                self.emoji_picker = None;
+                self.end_edit(window, cx);
+                self.clear_attachment();
+                self.reset_pagination();
+                self.groups.clear();
+                self.snapshot.messages.clear();
+                self.snapshot.timeline_ready = false;
+                self.latest_visible = None;
+                if !self.preview {
+                    self.snapshot.members.clear();
+                    self.snapshot.members_state = crate::backend::MembersState::Loading;
+                    self.snapshot.typing.clear();
+                }
+                self.scroller.update(cx, |state, cx| state.reset(0, cx));
+                self.queue_selection(None, window, cx);
+            }
+        }
+    }
+
+    fn restore_nav_page(&mut self, page: NavPage, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::ui::spaces::ManageKind;
+        self.pending_history_thread = None;
+        match page {
+            NavPage::Workspace { space, room, panel } => {
+                self.restore_space_and_room(space, room, window, cx);
+                match panel {
+                    None => {
+                        self.search_open = false;
+                        self.close_thread(cx);
+                        self.close_profile(cx);
+                        self.restore_focus(window, cx);
+                    }
+                    Some(NavPanel::Search) => {
+                        self.close_thread(cx);
+                        self.close_profile(cx);
+                        self.search_open = true;
+                    }
+                    Some(NavPanel::Thread { room, root_event }) => {
+                        self.search_open = false;
+                        self.close_profile(cx);
+                        let already_open = self.thread.as_ref().is_some_and(|t| {
+                            t.room == room
+                                && t.root.event_id.as_deref().unwrap_or(t.root.id.as_str())
+                                    == root_event
+                        });
+                        if !already_open {
+                            if self.preview
+                                || (self.snapshot.selected_room == room
+                                    && self.snapshot.timeline_ready)
+                            {
+                                self.open_thread_event_inner(root_event, false, window, cx);
+                            } else {
+                                self.close_thread(cx);
+                                self.pending_history_thread = Some((room, root_event));
+                            }
+                        }
+                    }
+                    Some(NavPanel::Profile { id, name }) => {
+                        self.search_open = false;
+                        self.close_thread(cx);
+                        if self.profile.as_ref().is_none_or(|p| p.id != id) {
+                            self.open_profile_inner(id, name, false, window, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            NavPage::Directory {
+                space,
+                room,
+                directory_space,
+            } => {
+                self.restore_space_and_room(space, room, window, cx);
+                self.open_management_inner(
+                    ManageKind::Directory(directory_space),
+                    false,
+                    window,
+                    cx,
+                );
+            }
+            NavPage::Leave {
+                space,
+                room,
+                leave_space,
+            } => {
+                self.restore_space_and_room(space, room, window, cx);
+                self.open_management_inner(ManageKind::Leave(leave_space), false, window, cx);
+            }
+        }
+    }
+
+    /// Mouse Back/Forward and ⌘[ / ⌘]: move through visited pages, panels, and overlays.
     pub(super) fn navigate_history(
         &mut self,
         back: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.viewer.is_some() {
+            if back {
+                self.close_viewer(window, cx);
+            }
+            return;
+        }
+        if self.notifications_open {
+            if back {
+                self.close_notifications(window, cx);
+            }
+            return;
+        }
+        if self.adding_account {
+            if !self.busy && self.oauth_cancel.is_none() {
+                if back {
+                    if self.options.is_some() {
+                        self.last_login_options = self.options.take();
+                        self.choosing_server = true;
+                        self.password
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    } else {
+                        self.cancel_add_account(window, cx);
+                    }
+                } else if self.options.is_none()
+                    && let Some(options) = self.last_login_options.take()
+                {
+                    self.options = Some(options);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if self.call_fills_window() {
+            if back {
+                self.toggle_call_full_screen(window, cx);
+            }
+            return;
+        }
+        if self.emoji_picker.is_some() {
+            if back {
+                self.close_emoji(window, cx);
+            }
+            return;
+        }
+        if self.snapshot.session_state != twayblade_core::auth::SessionState::Active {
+            if back && self.confirm_session_reset && !self.busy {
+                self.confirm_session_reset = false;
+                cx.notify();
+            }
+            return;
+        }
+        if self.snapshot.user_id.is_empty() {
+            if !self.busy && self.oauth_cancel.is_none() {
+                if back {
+                    if self.options.is_some() {
+                        self.last_login_options = self.options.take();
+                        self.choosing_server = true;
+                        self.password
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    } else if self.choosing_server {
+                        self.choosing_server = false;
+                        cx.notify();
+                    }
+                } else if self.options.is_none() {
+                    if !self.choosing_server && self.last_login_options.is_some() {
+                        self.choosing_server = true;
+                        cx.notify();
+                    } else if let Some(options) = self.last_login_options.take() {
+                        self.choosing_server = true;
+                        self.options = Some(options);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+        if self
+            .management
+            .as_ref()
+            .is_some_and(|page| page.kind.is_dialog())
+        {
+            if back {
+                self.close_management_page(window, cx);
+            }
+            return;
+        }
+        if !self.can_navigate(back) {
+            return;
+        }
         loop {
             let next = if back {
                 self.history_back.pop()
@@ -1829,20 +3026,77 @@ impl MatrixApp {
                 self.history_forward.pop()
             };
             let Some(next) = next else { return };
-            if !self.snapshot.rooms.iter().any(|room| room.id == next) {
+            let current = self.current_nav_page();
+            if next == current || !self.nav_page_valid(&next) {
                 continue;
             }
-            if let Some(current) = self.navigation.selected_room.clone() {
-                if back {
-                    self.history_forward.push(current);
-                } else {
-                    self.history_back.push(current);
-                }
+            if back {
+                self.history_forward.push(current);
+            } else {
+                self.history_back.push(current);
             }
-            self.navigating_history = true;
-            self.select_room(next, window, cx);
+            self.restore_nav_page(next, window, cx);
             return;
         }
+    }
+
+    pub(super) fn set_unread(&mut self, room: String, window: &Window, cx: &mut Context<Self>) {
+        if self.preview {
+            if let Some(entry) = self
+                .snapshot
+                .rooms
+                .iter_mut()
+                .find(|entry| entry.id == room)
+            {
+                entry.unread = entry.unread.max(1);
+            }
+            cx.notify();
+            return;
+        }
+        self.job(
+            window,
+            cx,
+            move |backend| backend.set_unread(room, true),
+            |this, result, _, cx| {
+                if let Err(error) = result {
+                    this.status = error.to_string();
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub(super) fn set_archived(
+        &mut self,
+        room: String,
+        archived: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preview {
+            if let Some(entry) = self
+                .snapshot
+                .rooms
+                .iter_mut()
+                .find(|entry| entry.id == room)
+            {
+                entry.archived = archived;
+                entry.favourite &= !archived;
+            }
+            cx.notify();
+            return;
+        }
+        self.job(
+            window,
+            cx,
+            move |backend| backend.set_archived(room, archived),
+            |this, result, _, cx| {
+                if let Err(error) = result {
+                    this.status = error.to_string();
+                }
+                cx.notify();
+            },
+        );
     }
 
     pub(super) fn set_favourite(
@@ -1860,6 +3114,7 @@ impl MatrixApp {
                 .find(|entry| entry.id == room)
             {
                 entry.favourite = favourite;
+                entry.archived &= !favourite;
             }
             cx.notify();
             return;
@@ -1895,8 +3150,12 @@ impl MatrixApp {
                 }
                 match result {
                     Ok(crate::backend::SpaceOutcome::Room(id)) => {
-                        this.close_profile(cx);
-                        this.select_room(id, window, cx);
+                        this.navigation.selected_space = None;
+                        if this.navigation.selected_room.as_ref() == Some(&id) {
+                            this.dismiss_panel(window, cx);
+                        } else {
+                            this.select_room(id, window, cx);
+                        }
                     }
                     Ok(_) => {}
                     Err(error) => this.status = error.to_string(),
@@ -2177,7 +3436,11 @@ impl MatrixApp {
         if text.is_empty() {
             return;
         }
+        let before = self.current_nav_page();
+        self.pending_history_thread = None;
+        self.management = None;
         self.search_open = true;
+        self.record_history(before);
         if self.preview {
             cx.notify();
             return;
@@ -2190,7 +3453,10 @@ impl MatrixApp {
             twayblade_core::search::SearchQuery {
                 text,
                 room,
-                sender: None,
+                sender: self
+                    .search_sender
+                    .clone()
+                    .and_then(|user| user.try_into().ok()),
                 has_file: self.search_has_file,
             },
             window,
@@ -2319,6 +3585,13 @@ impl MatrixApp {
 impl MatrixApp {
     /// Settings: apply the size now; the caller saves preferences through the
     /// app's own writer, so this never races other settings changes on disk.
+    /// Loads one image while automatic download is off (#174).
+    pub(crate) fn load_image(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(backend) = &self.backend {
+            let _ = backend.load_preview(id);
+        }
+        cx.notify();
+    }
     pub fn set_timeline_preview_size(&mut self, size: twayblade_core::conversation::PreviewSize) {
         self.preferences.chat.preview_size = size;
         if let Some(backend) = &self.backend {
@@ -2337,8 +3610,10 @@ impl MatrixApp {
             let mut visible = self.visible_images.borrow_mut();
             let slot = &mut visible[usize::from(in_thread)];
             for message in messages {
-                if message.kind == crate::backend::MessageKind::Image
-                    && slot.len() < 128
+                if matches!(
+                    message.kind,
+                    crate::backend::MessageKind::Image | crate::backend::MessageKind::Sticker
+                ) && slot.len() < 128
                     && !slot.contains(&message.id)
                 {
                     slot.push(message.id.clone());

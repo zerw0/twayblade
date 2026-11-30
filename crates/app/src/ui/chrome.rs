@@ -90,7 +90,7 @@ impl MatrixApp {
         };
         h_flex()
             .relative()
-            .w(px(RAIL_WIDTH))
+            .w_full()
             .h(px(36.))
             .justify_center()
             .child(
@@ -138,6 +138,7 @@ impl MatrixApp {
     }
 
     pub(crate) fn rail_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::menu::DropdownMenu as _;
         let palette = theme::palette(cx);
         let selected = self.navigation.selected_space.clone();
         let in_any_space = |id: &str| {
@@ -150,7 +151,9 @@ impl MatrixApp {
             .snapshot
             .rooms
             .iter()
-            .filter(|room| !room.is_space && !room.muted && !in_any_space(&room.id))
+            .filter(|room| {
+                !room.is_space && !room.muted && (room.direct || !in_any_space(&room.id))
+            })
             .fold(0u64, |sum, room| sum.saturating_add(room.unread));
         let mut rail = v_flex()
             .id("space-rail")
@@ -181,12 +184,23 @@ impl MatrixApp {
             },
             cx,
         ));
-        for space in self.snapshot.spaces.clone() {
+        for space in self
+            .snapshot
+            .spaces
+            .clone()
+            .into_iter()
+            .filter(|space| crate::model::Navigation::rail_space(space, &self.snapshot))
+        {
             let unread = self
                 .snapshot
                 .rooms
                 .iter()
-                .filter(|room| !room.is_space && !room.muted && space.room_ids.contains(&room.id))
+                .filter(|room| {
+                    !room.is_space
+                        && !room.direct
+                        && !room.muted
+                        && space.room_ids.contains(&room.id)
+                })
                 .fold(0u64, |sum, room| sum.saturating_add(room.unread));
             // A space's own picture fills the tile; initials remain the fallback.
             let label = if space.avatar.is_some() {
@@ -206,7 +220,10 @@ impl MatrixApp {
             let tile = self.rail_tile(
                 RailTile {
                     fill: Some(theme::avatar_color(&space.id)),
-                    selected: selected.as_ref() == Some(&space.id),
+                    selected: selected.as_ref() == Some(&space.id)
+                        || selected
+                            .as_ref()
+                            .is_some_and(|id| space.room_ids.contains(id)),
                     space: Some(space.id.clone()),
                     name,
                     content: label,
@@ -217,33 +234,40 @@ impl MatrixApp {
             rail = rail.child(
                 div()
                     .id(SharedString::from(format!("space-context-{}", space.id)))
+                    .w_full()
                     .child(tile)
                     .context_menu(move |menu, _, _| {
                         let browse = browse_id.clone();
                         let leave = leave_id.clone();
                         let view = weak.clone();
                         let leave_view = weak.clone();
-                        menu.item(PopupMenuItem::new("Browse rooms").on_click(
-                            move |_, window, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.open_management(
-                                        crate::ui::spaces::ManageKind::Directory(browse.clone()),
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            },
-                        ))
+                        menu.item(
+                            PopupMenuItem::new("Space Home")
+                                .icon(IconName::House)
+                                .on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.open_management(
+                                            crate::ui::spaces::ManageKind::Directory(
+                                                browse.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
                         .item(
-                            PopupMenuItem::new("Leave space…").on_click(move |_, window, cx| {
-                                let _ = leave_view.update(cx, |this, cx| {
-                                    this.open_management(
-                                        crate::ui::spaces::ManageKind::Leave(leave.clone()),
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            }),
+                            PopupMenuItem::new("Leave space…")
+                                .icon(IconName::LogOut)
+                                .on_click(move |_, window, cx| {
+                                    let _ = leave_view.update(cx, |this, cx| {
+                                        this.open_management(
+                                            crate::ui::spaces::ManageKind::Leave(leave.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
                         )
                     }),
             );
@@ -257,11 +281,41 @@ impl MatrixApp {
                 .border_dashed()
                 .border_color(cx.theme().border)
                 .icon(IconName::Plus)
-                .accessibility_label("Join a space")
-                .tooltip("Join a Space…")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_management(crate::ui::spaces::ManageKind::JoinSpace, window, cx)
-                })),
+                .accessibility_label("Add a space")
+                .tooltip("Create or Join a Space…")
+                .dropdown_menu_with_anchor(Anchor::TopLeft, {
+                    let weak = cx.entity().downgrade();
+                    move |menu, _, _| {
+                        let create = weak.clone();
+                        let join = weak.clone();
+                        menu.item(
+                            PopupMenuItem::new("Create Space…")
+                                .icon(IconName::SquarePlus)
+                                .on_click(move |_, window, cx| {
+                                    let _ = create.update(cx, |this, cx| {
+                                        this.open_management(
+                                            crate::ui::spaces::ManageKind::CreateSpace,
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Join a Space…")
+                                .icon(IconName::LogIn)
+                                .on_click(move |_, window, cx| {
+                                    let _ = join.update(cx, |this, cx| {
+                                        this.open_management(
+                                            crate::ui::spaces::ManageKind::JoinSpace,
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                    }
+                }),
         );
         rail.into_any_element()
     }
@@ -281,29 +335,42 @@ impl MatrixApp {
         let id = room.id.clone();
         let unread = room.unread > 0 && !selected && !room.muted;
         let muted = cx.theme().muted_foreground;
+        let two_lines = self.preferences.appearance.room_previews;
+        // Two-line rows get a larger picture, as in Mail and Messages.
+        let size = if two_lines { 30. } else { 16. };
         // DMs and rooms with their own picture show it; others show # or a lock.
-        let icon = if room.direct || room.avatar.is_some() {
+        let icon = if room.channel_kind == twayblade_core::channels::ChannelKind::Voice {
+            Icon::new(IconName::Mic)
+                .size(px(12.))
+                .text_color(muted)
+                .into_any_element()
+        } else if room.direct || room.avatar.is_some() {
             let avatar = self
                 .avatar_image(
                     room.avatar.as_deref(),
                     &room.id,
                     &room.name,
-                    16.,
-                    if room.direct { 8. } else { 4. },
+                    size,
+                    size / 2.,
                     cx,
                 )
-                .text_size(px(8.))
+                .text_size(px(size / 2.))
                 .into_any_element();
             if room.direct {
-                self.with_presence(avatar, room.presence.as_ref(), 16., cx)
+                self.with_presence(avatar, room.presence.as_ref(), size, cx)
             } else {
                 avatar
             }
         } else {
             div()
-                .w(px(16.))
+                .w(px(size))
+                .h(px(size))
                 .flex()
+                .items_center()
                 .justify_center()
+                .when(two_lines, |tile| {
+                    tile.rounded_full().bg(cx.theme().secondary)
+                })
                 .child(
                     Icon::new(if room.info_channel {
                         IconName::ScrollText
@@ -312,7 +379,7 @@ impl MatrixApp {
                     } else {
                         IconName::Lock
                     })
-                    .size(px(13.))
+                    .size(px(if two_lines { 15. } else { 13. }))
                     .text_color(muted),
                 )
                 .into_any_element()
@@ -328,38 +395,91 @@ impl MatrixApp {
                     badge(room.unread, cx)
                 }
             });
+        // With previews on, a second line shows the latest message.
+        let preview = self
+            .preferences
+            .appearance
+            .room_previews
+            .then(|| self.snapshot.activity_previews.get(&room.id))
+            .flatten()
+            .map(|preview| crate::ui::activity::preview_line(preview, room.direct));
+        let hover_fill = {
+            let accent = cx.theme().accent;
+            if cx.theme().is_dark() {
+                accent.opacity(0.5)
+            } else {
+                accent
+            }
+        };
+        let hovered = self.hovered_room.as_ref() == Some(&room.id);
+        let leaving = self.unhovered_room.as_ref() == Some(&room.id);
+        let reduce = self.snapshot.reduce_motion;
         let row = Button::new(SharedString::from(format!("room-{}", room.id)))
-            .ghost()
+            // A known handle, so F6 and the Archive menu item can focus the row.
+            .track_focus(&self.room_focus(&room.id, cx))
+            // The row paints its own hover fill so it can fade (#179); the
+            // button keeps the ghost press colour.
+            .custom(
+                gpui_kit::component::button::ButtonCustomVariant::new(cx)
+                    .hover(gpui_kit::transparent_black())
+                    .active(hover_fill),
+            )
             .w_full()
-            .h(px(density.row()))
+            .h(px(if two_lines {
+                density.preview_row()
+            } else {
+                density.row()
+            }))
             .p_0()
             .rounded(px(6.))
             // macOS reports selection only for list-like roles, so the label
             // says it too; the inner row paints it.
             .selected(selected)
             .bg(gpui_kit::transparent_black())
-            .accessibility_label(room_label(room, selected))
-            .child(
+            .accessibility_label(match &preview {
+                Some(line) => format!("{}, {line}", room_label(room, selected)),
+                None => room_label(room, selected),
+            })
+            .child(crate::ui::motion::hover_fill(
                 h_flex()
                     .size_full()
                     .px(px(8.))
-                    .gap(px(8.))
+                    .gap(px(if two_lines { 10. } else { 8. }))
                     .rounded(px(6.))
                     .when(selected, |row| row.bg(palette.selection))
                     .when(room.muted && !selected, |row| row.opacity(0.55))
                     .text_color(cx.theme().foreground)
                     .child(icon)
                     .child(
-                        div()
+                        v_flex()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_left()
-                            .text_size(px(13.))
-                            .when(unread || selected, |name| {
-                                name.font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .child(room.name.clone()),
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_left()
+                                    .text_size(px(13.))
+                                    .when(unread || selected, |name| {
+                                        name.font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .child(room.name.clone()),
+                            )
+                            .when(two_lines, |column| {
+                                // Keep the line's height when the preview is
+                                // still loading, so rows don't jump.
+                                column.child(
+                                    div()
+                                        .truncate()
+                                        .text_left()
+                                        .text_size(px(12.))
+                                        .text_color(if unread {
+                                            cx.theme().foreground
+                                        } else {
+                                            muted
+                                        })
+                                        .child(preview.clone().unwrap_or_else(|| "\u{a0}".into())),
+                                )
+                            }),
                     )
                     .when(moved, |row| {
                         row.child(self.local_order_mark(
@@ -368,7 +488,12 @@ impl MatrixApp {
                         ))
                     })
                     .children(badge),
-            )
+                SharedString::from(format!("room-hover-{}", room.id)),
+                hovered && !selected,
+                leaving && !selected,
+                hover_fill,
+                reduce,
+            ))
             .on_click(cx.listener(move |this, _, window, cx| {
                 // Choosing a search result ends the conversation search.
                 if !this.search.read(cx).value().is_empty() && !this.search_open {
@@ -379,11 +504,27 @@ impl MatrixApp {
             }));
         let room_id = room.id.clone();
         let favourite = room.favourite;
+        let archived = room.archived;
+        let has_unread = room.unread > 0 || room.mentions > 0;
         let weak = cx.entity().downgrade();
         let available = self.preview || self.snapshot.notifications.ready;
         let selected_mode = self.snapshot.notifications.room_mode(&room.id);
         div()
             .id(SharedString::from(format!("room-context-{}", room.id)))
+            .on_hover({
+                let room_id = room.id.clone();
+                cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        if this.hovered_room.as_ref() != Some(&room_id) {
+                            this.unhovered_room = this.hovered_room.replace(room_id.clone());
+                            cx.notify();
+                        }
+                    } else if this.hovered_room.as_ref() == Some(&room_id) {
+                        this.unhovered_room = this.hovered_room.take();
+                        cx.notify();
+                    }
+                })
+            })
             .child(row)
             .context_menu(move |mut menu, _, _| {
                 use twayblade_core::notifications::{RoomMode, RuleChange};
@@ -396,11 +537,67 @@ impl MatrixApp {
                         } else {
                             "Add to Favourites"
                         })
+                        .icon(if favourite {
+                            IconName::StarOff
+                        } else {
+                            IconName::Star
+                        })
                         .on_click(move |_, window, cx| {
                             let _ = favourite_view.update(cx, |this, cx| {
                                 this.set_favourite(favourite_room.clone(), !favourite, window, cx)
                             });
                         }),
+                    )
+                    .separator();
+                if !has_unread {
+                    let unread_view = weak.clone();
+                    let unread_room = room_id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Mark as unread")
+                            .icon(IconName::Mail)
+                            .on_click(move |_, window, cx| {
+                                let _ = unread_view.update(cx, |this, cx| {
+                                    this.set_unread(unread_room.clone(), window, cx)
+                                });
+                            }),
+                    );
+                }
+                let archive_view = weak.clone();
+                let archive_room = room_id.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(if archived {
+                        "Move out of Archive"
+                    } else {
+                        "Archive"
+                    })
+                    .icon(if archived {
+                        IconName::ArchiveRestore
+                    } else {
+                        IconName::Archive
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ = archive_view.update(cx, |this, cx| {
+                            this.set_archived(archive_room.clone(), !archived, window, cx)
+                        });
+                    }),
+                );
+                let leave_view = weak.clone();
+                let leave_room = room_id.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new("Leave…")
+                            .icon(IconName::LogOut)
+                            .on_click(move |_, window, cx| {
+                                let _ = leave_view.update(cx, |this, cx| {
+                                    this.open_management(
+                                        crate::ui::spaces::ManageKind::LeaveRoom(
+                                            leave_room.clone(),
+                                        ),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
                     )
                     .separator();
                 // Personal order without dragging, for the keyboard.
@@ -671,24 +868,88 @@ impl MatrixApp {
         let status_msg = own
             .as_ref()
             .and_then(|presence| presence.status_msg.clone());
+        let has_archive = self.snapshot.rooms.iter().any(|room| room.archived);
+        let accounts = self.snapshot.accounts.clone();
+        let other = other_accounts_unread(&accounts);
+        let sign_out_label = format!("Sign Out of {}…", account_label(&user, &accounts));
         let weak = cx.entity().downgrade();
         Button::new("my-profile")
             .ghost()
             .h(px(28.))
             .px(px(3.))
-            .accessibility_label("Account and status")
+            .accessibility_label(match other {
+                (_, mentions) if mentions > 0 => format!(
+                    "Account and status, {mentions} {} in other accounts",
+                    if mentions == 1 { "mention" } else { "mentions" }
+                ),
+                (unread, _) if unread > 0 => {
+                    format!("Account and status, {unread} unread in other accounts")
+                }
+                _ => "Account and status".into(),
+            })
             .tooltip(user.clone())
-            .child(self.with_presence(avatar.into_any_element(), own.as_ref(), 22., cx))
+            .child(
+                div()
+                    .relative()
+                    .child(self.with_presence(avatar.into_any_element(), own.as_ref(), 22., cx))
+                    // Other accounts have something new; their counts are in the menu.
+                    .when(other.0 > 0 || other.1 > 0, |avatar| {
+                        avatar.child(
+                            div()
+                                .absolute()
+                                .top(px(-2.))
+                                .right(px(-2.))
+                                .size(px(8.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme::palette(cx).chrome)
+                                .bg(if other.1 > 0 {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().muted_foreground
+                                }),
+                        )
+                    }),
+            )
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                // Saved accounts first, the open one checked (shown once there
+                // is more than one), then Add Account….
+                if accounts.len() > 1 {
+                    for account in &accounts {
+                        let switch = weak.clone();
+                        let id = account.id.clone();
+                        menu =
+                            menu.item(account_menu_row(account).checked(account.active).on_click(
+                                move |_, window, cx| {
+                                    let _ = switch.update(cx, |this, cx| {
+                                        this.switch_account(id.clone(), window, cx)
+                                    });
+                                },
+                            ));
+                    }
+                }
+                let add = weak.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new("Add Account…")
+                            .icon(IconName::UserRoundPlus)
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    add.update(cx, |this, cx| this.begin_add_account(window, cx));
+                            }),
+                    )
+                    .separator();
                 let profile = weak.clone();
                 let id = user.clone();
-                menu = menu.item(PopupMenuItem::new("Your Profile").on_click(
-                    move |_, window, cx| {
-                        let _ = profile.update(cx, |this, cx| {
-                            this.open_profile(id.clone(), "You".into(), window, cx)
-                        });
-                    },
-                ));
+                menu = menu.item(
+                    PopupMenuItem::new("Your Profile")
+                        .icon(IconName::CircleUser)
+                        .on_click(move |_, window, cx| {
+                            let _ = profile.update(cx, |this, cx| {
+                                this.open_profile(id.clone(), "You".into(), window, cx)
+                            });
+                        }),
+                );
                 if enabled {
                     menu = menu.separator();
                     for (label, state) in [
@@ -708,30 +969,115 @@ impl MatrixApp {
                                 }),
                         );
                     }
-                    if status_msg.is_some() {
+                    {
                         let weak = weak.clone();
-                        menu = menu.item(PopupMenuItem::new("Clear Status Message").on_click(
-                            move |_, window, cx| {
+                        menu = menu.item(
+                            PopupMenuItem::new(if status_msg.is_some() {
+                                "Change Status Message…"
+                            } else {
+                                "Set Status Message…"
+                            })
+                            .icon(IconName::MessageSquareText)
+                            .on_click(move |_, window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
-                                    let state = this
-                                        .snapshot
-                                        .own_presence
-                                        .as_ref()
-                                        .map_or(State::Online, |presence| presence.state);
-                                    this.set_presence(state, None, window, cx)
+                                    this.open_management(
+                                        crate::ui::spaces::ManageKind::StatusMessage,
+                                        window,
+                                        cx,
+                                    )
                                 });
-                            },
-                        ));
+                            }),
+                        );
                     }
                 }
+                let create = weak.clone();
+                let dm = weak.clone();
+                let archive = weak.clone();
+                let invite = weak.clone();
                 let settings = weak.clone();
+                let sign_out = weak.clone();
                 menu.separator()
                     .item(
-                        PopupMenuItem::new("Account Settings…").on_click(move |_, _, cx| {
-                            let _ = settings.update(cx, |this, cx| {
-                                this.open_settings(crate::ui::settings::Section::Account, cx)
-                            });
-                        }),
+                        PopupMenuItem::new("Explore Public Rooms…")
+                            .icon(IconName::Compass)
+                            .on_click({
+                                let explore = weak.clone();
+                                move |_, window, cx| {
+                                    let _ = explore
+                                        .update(cx, |this, cx| this.open_explore(window, cx));
+                                }
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Create Room…")
+                            .icon(IconName::MessageSquarePlus)
+                            .on_click(move |_, window, cx| {
+                                let _ = create.update(cx, |this, cx| {
+                                    this.open_management(
+                                        crate::ui::spaces::ManageKind::Create,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Start a Direct Message…")
+                            .icon(IconName::MessageCirclePlus)
+                            .on_click(move |_, window, cx| {
+                                let _ = dm.update(cx, |this, cx| {
+                                    this.open_management(
+                                        crate::ui::spaces::ManageKind::Dm,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Invite a Contact…")
+                            .icon(IconName::Send)
+                            .on_click(move |_, window, cx| {
+                                let _ = invite.update(cx, |this, cx| {
+                                    this.open_management(
+                                        crate::ui::spaces::ManageKind::InviteContact,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Archive")
+                            .icon(IconName::Archive)
+                            .disabled(!has_archive)
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    archive.update(cx, |this, cx| this.show_archive(window, cx));
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Account Settings…")
+                            .icon(IconName::Settings)
+                            .on_click(move |_, _, cx| {
+                                let _ = settings.update(cx, |this, cx| {
+                                    this.open_settings(crate::ui::settings::Section::Account, cx)
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(sign_out_label.clone())
+                            .icon(IconName::LogOut)
+                            .on_click(move |_, window, cx| {
+                                let _ = sign_out.update(cx, |this, cx| {
+                                    this.open_management(
+                                        crate::ui::spaces::ManageKind::SignOut,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
                     )
             })
             .into_any_element()
@@ -782,49 +1128,143 @@ impl MatrixApp {
             .into_any_element()
     }
 
-    pub(crate) fn search_messages_row(&self, query: &str, cx: &mut Context<Self>) -> AnyElement {
-        Button::new("search-messages")
+    fn subspace_group(
+        &self,
+        space: &crate::backend::Space,
+        path: &mut std::collections::HashSet<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.expanded_subspaces.contains(&space.id);
+        let id = space.id.clone();
+        let avatar =
+            self.avatar_image(space.avatar.as_deref(), &space.id, &space.name, 24., 6., cx);
+        let header = Button::new(SharedString::from(format!("subspace-toggle-{}", space.id)))
             .ghost()
             .w_full()
-            .h(px(30.))
-            .px(px(8.))
-            .justify_start()
-            .accessibility_label(format!("Search messages for {query}"))
+            .h(px(36.))
+            .px(px(4.))
+            .rounded(px(6.))
+            .accessibility_label(format!(
+                "{}, {}",
+                space.name,
+                if expanded { "expanded" } else { "collapsed" }
+            ))
             .child(
                 h_flex()
                     .w_full()
-                    .gap(px(8.))
+                    .min_w_0()
+                    .gap(px(6.))
                     .child(
-                        Icon::new(IconName::Search)
-                            .size(px(14.))
-                            .text_color(cx.theme().muted_foreground),
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.)),
                     )
+                    .child(avatar)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_left()
-                            .child(format!("Search messages for “{query}”")),
-                    )
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .text_size(px(10.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("↩"),
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(space.name.clone()),
                     ),
             )
-            .on_click(cx.listener(|this, _, window, cx| this.run_message_search(window, cx)))
-            .into_any_element()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.expanded_subspaces.remove(&id) {
+                    this.expanded_subspaces.insert(id.clone());
+                }
+                cx.notify();
+            }));
+        let weak = cx.weak_entity();
+        let browse_id = space.id.clone();
+        let leave_id = space.id.clone();
+        let mut group = v_flex()
+            .id(SharedString::from(format!("subspace-group-{}", space.id)))
+            .role(Role::Group)
+            .aria_label(space.name.clone())
+            .aria_expanded(expanded)
+            .child(
+                div()
+                    .id(SharedString::from(format!("subspace-context-{}", space.id)))
+                    .child(header)
+                    .context_menu(move |menu, _, _| {
+                        let browse = browse_id.clone();
+                        let leave = leave_id.clone();
+                        let view = weak.clone();
+                        let leave_view = weak.clone();
+                        menu.item(
+                            PopupMenuItem::new("Browse rooms")
+                                .icon(IconName::Compass)
+                                .on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.open_management(
+                                            crate::ui::spaces::ManageKind::Directory(
+                                                browse.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Leave space…")
+                                .icon(IconName::LogOut)
+                                .on_click(move |_, window, cx| {
+                                    let _ = leave_view.update(cx, |this, cx| {
+                                        this.open_management(
+                                            crate::ui::spaces::ManageKind::Leave(leave.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                    }),
+            );
+        if expanded && path.len() < 32 && path.insert(space.id.clone()) {
+            let mut contents = v_flex().pl(px(12.));
+            for room in &self.snapshot.rooms {
+                if !room.is_space
+                    && !room.direct
+                    && !room.archived
+                    && crate::model::Navigation::room_in_space_group(
+                        space,
+                        &room.id,
+                        &self.snapshot,
+                    )
+                {
+                    contents = contents.child(self.room_row(room, None, cx));
+                }
+            }
+            for child in crate::model::Navigation::child_spaces(space, &self.snapshot) {
+                if !path.contains(&child.id) {
+                    contents = contents.child(self.subspace_group(child, path, cx));
+                }
+            }
+            path.remove(&space.id);
+            group = group.child(contents);
+        }
+        group.into_any_element()
     }
 
     pub(crate) fn sidebar_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let query = self.search.read(cx).value().to_lowercase();
+        let selected_space = self
+            .snapshot
+            .spaces
+            .iter()
+            .find(|space| Some(&space.id) == self.navigation.selected_space.as_ref());
+        let subspaces = selected_space
+            .filter(|_| query.is_empty())
+            .map(|space| crate::model::Navigation::child_spaces(space, &self.snapshot))
+            .unwrap_or_default();
         let visible: Vec<Room> = self
             .snapshot
             .rooms
@@ -835,6 +1275,14 @@ impl MatrixApp {
                 !room.is_space
                     && if query.is_empty() {
                         self.navigation.room_visible(&room.id, &self.snapshot)
+                            && (room.archived
+                                || selected_space.is_none_or(|space| {
+                                    crate::model::Navigation::room_in_space_group(
+                                        space,
+                                        &room.id,
+                                        &self.snapshot,
+                                    )
+                                }))
                     } else {
                         room.name.to_lowercase().contains(&query)
                     }
@@ -860,13 +1308,13 @@ impl MatrixApp {
             .min_h_0()
             .px(px(8.))
             .pb(px(10.))
-            .overflow_y_scroll();
-        let typed = self.search.read(cx).value().trim().to_owned();
-        if !typed.is_empty() {
-            list = list.child(div().pt(px(6.)).child(self.search_messages_row(&typed, cx)));
-        }
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll);
+        // Direct children so far; the Archive is scrolled to by its index.
+        let mut children = 0;
         if !self.snapshot.invites.is_empty() {
             list = list.child(self.invite_section(cx));
+            children += 1;
         }
         // Search results are not an arrangement; reordering applies to the
         // sections of Home or a space.
@@ -875,16 +1323,21 @@ impl MatrixApp {
             !self.preferences.sidebar.reorder_tip_dismissed && !self.reorder_tip_hidden;
         if reorderable && self.local_reorder_active() {
             list = list.child(self.local_reorder_banner(cx));
+            children += 1;
         }
-        let mut favourites: Vec<&Room> = visible.iter().filter(|room| room.favourite).collect();
+        let mut favourites: Vec<&Room> = visible
+            .iter()
+            .filter(|room| room.favourite && !room.archived)
+            .collect();
         let mut channels: Vec<&Room> = visible
             .iter()
-            .filter(|room| !room.favourite && !room.direct)
+            .filter(|room| !room.favourite && !room.archived && !room.direct)
             .collect();
         let mut direct: Vec<&Room> = visible
             .iter()
-            .filter(|room| !room.favourite && room.direct)
+            .filter(|room| !room.favourite && !room.archived && room.direct)
             .collect();
+        let archived: Vec<&Room> = visible.iter().filter(|room| room.archived).collect();
         let scope = self.order_scope();
         for key in self.sidebar_order.sections(&scope) {
             let (label, rooms, add) = match key {
@@ -910,9 +1363,30 @@ impl MatrixApp {
                     reorderable,
                     cx,
                 ));
+                children += 1;
+            }
+            // Subspaces stay grouped right after the space's own rooms.
+            if key == "rooms" {
+                for space in &subspaces {
+                    let mut path = std::collections::HashSet::new();
+                    if let Some(parent) = selected_space {
+                        path.insert(parent.id.clone());
+                    }
+                    list = list.child(self.subspace_group(space, &mut path, cx));
+                    children += 1;
+                }
             }
         }
-        if visible.is_empty() {
+        if !archived.is_empty() {
+            // The Archive keeps its own order and cannot be rearranged.
+            list = list.child(
+                self.sidebar_section(&scope, "archive", "Archive", archived, None, false, cx),
+            );
+            if self.reveal_archive {
+                self.sidebar_scroll.scroll_to_item(children);
+            }
+        }
+        if visible.is_empty() && subspaces.is_empty() {
             let empty = if !query.is_empty() {
                 "No conversations match your search."
             } else if self.snapshot.spaces_loaded {
@@ -932,6 +1406,7 @@ impl MatrixApp {
         }
         v_flex()
             .id("sidebar")
+            .track_focus(&self.sidebar_area)
             .role(Role::Navigation)
             .aria_label("Conversations")
             .w(px(SIDEBAR_WIDTH))
@@ -947,18 +1422,42 @@ impl MatrixApp {
                     .pl(px(12.))
                     .pr(px(8.))
                     .gap(px(4.))
-                    .child(
-                        div()
+                    .child({
+                        let heading = div()
                             .id("sidebar-title")
                             .role(Role::Heading)
                             .aria_label(title.clone())
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_left()
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
+                            .child(title.clone());
+                        // A space's name opens its home (#177).
+                        match self.navigation.selected_space.clone() {
+                            Some(space) => Button::new("open-space-home")
+                                .ghost()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(28.))
+                                .px(px(4.))
+                                .ml(px(-4.))
+                                .justify_start()
+                                .accessibility_label(format!("{title}, Space Home"))
+                                .tooltip("Space Home")
+                                .child(heading)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_management(
+                                        crate::ui::spaces::ManageKind::Directory(space.clone()),
+                                        window,
+                                        cx,
+                                    )
+                                }))
+                                .into_any_element(),
+                            None => heading.into_any_element(),
+                        }
+                    })
                     // How to arrange rooms just for yourself, until dismissed.
                     .when(show_tip_button, |header| {
                         header.child(
@@ -975,32 +1474,41 @@ impl MatrixApp {
                                 })),
                         )
                     })
-                    .child(
-                        Button::new("new-room")
-                            .ghost()
-                            .size(px(26.))
-                            .icon(IconName::Plus)
-                            .accessibility_label("Create a room")
-                            .tooltip("Create Room…  ⇧⌘N")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_management(
-                                    crate::ui::spaces::ManageKind::Create,
-                                    window,
-                                    cx,
-                                )
-                            })),
-                    )
-                    .child(
-                        Button::new("new-dm")
-                            .size(px(26.))
-                            .rounded(px(7.))
-                            .icon(IconName::SquarePen)
-                            .accessibility_label("Start a direct message")
-                            .tooltip("New Direct Message…  ⌘N")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_management(crate::ui::spaces::ManageKind::Dm, window, cx)
-                            })),
-                    ),
+                    .when(self.navigation.selected_space.is_some(), |header| {
+                        header.child(
+                            Button::new("new-room")
+                                .disabled(self.navigation.selected_space.is_none())
+                                .ghost()
+                                .size(px(26.))
+                                .icon(IconName::Plus)
+                                .accessibility_label("Create a room")
+                                .tooltip("Create Room…  ⇧⌘N")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_management(
+                                        crate::ui::spaces::ManageKind::Create,
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                    })
+                    .when(self.navigation.selected_space.is_none(), |header| {
+                        header.child(
+                            Button::new("new-dm")
+                                .size(px(26.))
+                                .rounded(px(7.))
+                                .icon(IconName::SquarePen)
+                                .accessibility_label("Start a direct message")
+                                .tooltip("New Direct Message…  ⌘N")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_management(
+                                        crate::ui::spaces::ManageKind::Dm,
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                    }),
             )
             .when(show_tip_button && self.reorder_tip_open, |sidebar| {
                 sidebar.child(self.reorder_tip(cx))
@@ -1016,25 +1524,15 @@ impl MatrixApp {
             .into_any_element()
     }
 
-    /// The window title bar: navigation on the left, search in the middle,
+    /// The window title bar: native window controls, search in the middle,
     /// status and account on the right. On macOS it is also the drag region.
     pub(crate) fn window_titlebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = theme::palette(cx);
         let muted = cx.theme().muted_foreground;
         let user = self.snapshot.user_id.clone();
         let connected = self.snapshot.sync_status.starts_with("Connected");
-        let nav_button = |id: &'static str, icon: IconName, label: &'static str, enabled: bool| {
-            Button::new(id)
-                .ghost()
-                .size(px(26.))
-                .icon(icon)
-                .accessibility_label(label)
-                .tooltip(label)
-                .disabled(!enabled)
-                .toolbar_control()
-        };
         self.toolbar("window-titlebar", cx)
-            .h(px(40.))
+            .h(px(if cfg!(target_os = "macos") { 32. } else { 40. }))
             .gap(px(12.))
             .pl(px(if cfg!(target_os = "macos") {
                 TRAFFIC_LIGHTS_WIDTH
@@ -1045,46 +1543,46 @@ impl MatrixApp {
             .bg(palette.chrome)
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        nav_button(
-                            "toggle-sidebar",
-                            IconName::PanelLeft,
-                            "Toggle Sidebar  ⌃⌘S",
-                            true,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar_open = !this.sidebar_open;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        nav_button(
+            .child({
+                // Back and Forward, as in Safari and Finder; Settings ›
+                // Appearance can hide them (⌘[ and ⌘] still work).
+                let arrows = self.preferences.appearance.navigation_arrows;
+                let arrow =
+                    |id: &'static str, icon: IconName, label: &'static str, enabled: bool| {
+                        Button::new(id)
+                            .toolbar_control()
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(icon).size(px(16.)))
+                            .accessibility_label(label)
+                            .tooltip(label)
+                            .disabled(!enabled)
+                    };
+                h_flex().flex_1().min_w_0().gap(px(2.)).when(arrows, |bar| {
+                    bar.child(
+                        arrow(
                             "nav-back",
                             IconName::ChevronLeft,
                             "Back  ⌘[",
-                            !self.history_back.is_empty(),
+                            self.can_navigate(true),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.navigate_history(true, window, cx)
                         })),
                     )
                     .child(
-                        nav_button(
+                        arrow(
                             "nav-forward",
                             IconName::ChevronRight,
                             "Forward  ⌘]",
-                            !self.history_forward.is_empty(),
+                            self.can_navigate(false),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.navigate_history(false, window, cx)
                         })),
-                    ),
-            )
+                    )
+                })
+            })
             .child(
                 div()
                     .id("title-search")
@@ -1143,18 +1641,8 @@ impl MatrixApp {
                                 })
                         })
                     })
-                    .child(
-                        Button::new("open-notifications")
-                            .toolbar_control()
-                            .ghost()
-                            .size(px(26.))
-                            .icon(IconName::Bell)
-                            .accessibility_label("Notification settings")
-                            .tooltip("Notifications")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_settings(crate::ui::settings::Section::Notifications, cx)
-                            })),
-                    )
+                    .children(self.update_available_button(cx))
+                    .child(self.notifications_button(cx))
                     .child(
                         Button::new("open-settings")
                             .toolbar_control()
@@ -1174,6 +1662,47 @@ impl MatrixApp {
                     ),
             )
             .into_any_element()
+    }
+}
+
+impl MatrixApp {
+    /// A quiet title-bar notice while a newer release is available (#56); it
+    /// opens Settings › General, where the notes and the download are.
+    fn update_available_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use twayblade_platform::updates::Phase;
+        let updater = &self.snapshot.updater;
+        let available = updater
+            .available
+            .as_ref()
+            .filter(|_| updater.phase == Phase::Available)?;
+        let label = format!("Twayblade {} is available", available.version);
+        Some(
+            Button::new("update-available")
+                .toolbar_control()
+                .ghost()
+                .xsmall()
+                .h(px(24.))
+                .px(px(8.))
+                .accessibility_label(format!("{label}. Open update settings"))
+                .tooltip(label)
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(cx.theme().primary),
+                        )
+                        .child("Update"),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_settings(crate::ui::settings::Section::General, cx)
+                }))
+                .into_any_element(),
+        )
     }
 }
 
@@ -1197,9 +1726,117 @@ pub(crate) fn room_label(room: &Room, selected: bool) -> String {
     label
 }
 
+/// How the account menu names a user: the local part (`alice`) while it is
+/// unique among saved accounts, else the full Matrix ID.
+/// A saved account in the avatar menu: its ID, then for an account that is not
+/// open its unread count, accented only for mentions, as in the sidebar.
+fn account_menu_row(account: &crate::backend::AccountEntry) -> PopupMenuItem {
+    let user = account.user_id.clone();
+    let count = (!account.active).then_some((account.unread, account.mentions));
+    let label = account_row_label(account);
+    PopupMenuItem::element(move |_, cx| {
+        let badge = count.and_then(|(unread, mentions)| {
+            if mentions > 0 {
+                Some(
+                    badge(mentions, cx)
+                        .bg(cx.theme().primary)
+                        .text_color(cx.theme().primary_foreground),
+                )
+            } else {
+                (unread > 0).then(|| badge(unread, cx))
+            }
+        });
+        h_flex()
+            .id(SharedString::from(format!("account-row-{user}")))
+            .aria_label(label.clone())
+            .w_full()
+            .min_w(px(220.))
+            .gap(px(12.))
+            .child(div().flex_1().min_w_0().truncate().child(user.clone()))
+            .children(badge)
+    })
+}
+
+/// What a screen reader hears for an account row; the open account's counts
+/// are in its sidebar, so only other accounts mention theirs.
+pub(crate) fn account_row_label(account: &crate::backend::AccountEntry) -> String {
+    let user = &account.user_id;
+    match (account.active, account.unread, account.mentions) {
+        (false, _, mentions) if mentions > 0 => format!(
+            "{user}, {mentions} {}",
+            if mentions == 1 { "mention" } else { "mentions" }
+        ),
+        (false, unread, _) if unread > 0 => format!("{user}, {unread} unread"),
+        _ => user.clone(),
+    }
+}
+
+/// Unread messages in signed-in accounts that are not open.
+pub(crate) fn other_accounts_unread(accounts: &[crate::backend::AccountEntry]) -> (u64, u64) {
+    accounts
+        .iter()
+        .filter(|account| !account.active)
+        .fold((0, 0), |(unread, mentions), account| {
+            (
+                unread.saturating_add(account.unread),
+                mentions.saturating_add(account.mentions),
+            )
+        })
+}
+
+pub(crate) fn account_label(user_id: &str, accounts: &[crate::backend::AccountEntry]) -> String {
+    let local = |id: &str| {
+        id.strip_prefix('@')
+            .and_then(|rest| rest.split(':').next())
+            .unwrap_or(id)
+            .to_owned()
+    };
+    let mine = local(user_id);
+    let shared = accounts
+        .iter()
+        .filter(|account| account.user_id != user_id && local(&account.user_id) == mine)
+        .count();
+    if shared == 0 && !mine.is_empty() {
+        mine
+    } else {
+        user_id.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Room, room_label};
+    use super::{Room, account_row_label, other_accounts_unread, room_label};
+    use crate::backend::AccountEntry;
+
+    #[test]
+    fn other_accounts_announce_mentions_before_unread() {
+        let entry = |active, unread, mentions| AccountEntry {
+            user_id: "@sam:example.org".into(),
+            active,
+            unread,
+            mentions,
+            ..Default::default()
+        };
+        assert_eq!(
+            account_row_label(&entry(false, 5, 2)),
+            "@sam:example.org, 2 mentions"
+        );
+        assert_eq!(
+            account_row_label(&entry(false, 5, 1)),
+            "@sam:example.org, 1 mention"
+        );
+        assert_eq!(
+            account_row_label(&entry(false, 3, 0)),
+            "@sam:example.org, 3 unread"
+        );
+        assert_eq!(account_row_label(&entry(false, 0, 0)), "@sam:example.org");
+        // The open account's counts are in its sidebar.
+        assert_eq!(account_row_label(&entry(true, 3, 1)), "@sam:example.org");
+        assert_eq!(
+            other_accounts_unread(&[entry(true, 9, 9), entry(false, 3, 1), entry(false, 2, 0)]),
+            (5, 1)
+        );
+    }
 
     #[test]
     fn room_rows_read_name_selection_and_attention() {

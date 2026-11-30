@@ -303,7 +303,7 @@ impl MatrixApp {
         self.job(
             window,
             cx,
-            move |backend| backend.send_text(room, body),
+            move |backend| backend.send_text(room, body, None, Vec::new()),
             move |this, result, window, cx| {
                 if this.snapshot.user_id != account {
                     return;

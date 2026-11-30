@@ -26,6 +26,8 @@ use std::{collections::HashSet, sync::Arc};
 pub enum SpaceError {
     #[error("invalid_identifier")]
     InvalidId,
+    #[error("channel_space_required")]
+    SpaceRequired,
     #[error("not_a_space")]
     NotSpace,
     #[error("space_unavailable")]
@@ -40,6 +42,10 @@ pub enum SpaceError {
     Leave,
     #[error("create_failed")]
     Create,
+    #[error("invite_denied")]
+    InviteDenied,
+    #[error("invite_failed")]
+    InviteFailed,
     #[error("parent_link_failed")]
     ParentLink { room: String },
 }
@@ -62,11 +68,21 @@ pub struct DirectoryRoom {
     pub suggested: bool,
     pub access: JoinAccess,
     pub via: Vec<String>,
+    /// The room's picture (mxc URI).
+    pub avatar: Option<String>,
+    /// Joined members, as the server reports them.
+    pub members: u64,
+    /// For a space, how many rooms and spaces it lists.
+    pub children: u64,
 }
 #[derive(Clone, Default)]
 pub struct DirectorySnapshot {
     pub space: String,
     pub name: String,
+    pub topic: Option<String>,
+    pub avatar: Option<String>,
+    pub members: u64,
+    pub access: JoinAccess,
     pub rooms: Vec<DirectoryRoom>,
     pub end_reached: bool,
     pub inaccessible: u64,
@@ -103,15 +119,11 @@ impl Directory {
                 joined: r.state == Some(RoomState::Joined),
                 invited: r.state == Some(RoomState::Invited),
                 suggested: r.suggested,
-                access: match r.join_rule {
-                    Some(JoinRuleSummary::Public) => JoinAccess::Public,
-                    Some(JoinRuleSummary::Restricted(_) | JoinRuleSummary::KnockRestricted(_)) => {
-                        JoinAccess::Restricted
-                    }
-                    Some(JoinRuleSummary::Invite | JoinRuleSummary::Knock) => JoinAccess::Invite,
-                    _ => JoinAccess::Unknown,
-                },
+                access: join_access(r.join_rule.as_ref()),
                 via: r.via.iter().map(ToString::to_string).collect(),
+                avatar: r.avatar_url.as_ref().map(ToString::to_string),
+                members: r.num_joined_members,
+                children: r.children_count,
             })
             .collect();
         DirectorySnapshot {
@@ -120,6 +132,12 @@ impl Directory {
                 .as_ref()
                 .map(|s| s.display_name.clone())
                 .unwrap_or_else(|| self.space.clone()),
+            topic: space.as_ref().and_then(|s| s.topic.clone()),
+            avatar: space
+                .as_ref()
+                .and_then(|s| s.avatar_url.as_ref().map(ToString::to_string)),
+            members: space.as_ref().map_or(0, |s| s.num_joined_members),
+            access: join_access(space.as_ref().and_then(|s| s.join_rule.as_ref())),
             inaccessible: if end_reached {
                 space
                     .as_ref()
@@ -131,6 +149,16 @@ impl Directory {
             rooms,
             end_reached,
         }
+    }
+}
+fn join_access(rule: Option<&JoinRuleSummary>) -> JoinAccess {
+    match rule {
+        Some(JoinRuleSummary::Public) => JoinAccess::Public,
+        Some(JoinRuleSummary::Restricted(_) | JoinRuleSummary::KnockRestricted(_)) => {
+            JoinAccess::Restricted
+        }
+        Some(JoinRuleSummary::Invite | JoinRuleSummary::Knock) => JoinAccess::Invite,
+        _ => JoinAccess::Unknown,
     }
 }
 #[derive(Clone, Default)]
@@ -161,12 +189,28 @@ impl LeavePlan {
             .map_err(|_| SpaceError::Leave)
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateKind {
+    Text,
+    Voice,
+    Space,
+}
+
 #[derive(Clone)]
 pub struct CreateRoom {
     pub name: String,
     pub topic: String,
     pub encrypted: bool,
     pub parent: Option<String>,
+}
+impl CreateRoom {
+    fn validate(&self) -> Result<(), SpaceError> {
+        let parent = self.parent.as_deref().ok_or(SpaceError::SpaceRequired)?;
+        if self.name.trim().is_empty() || RoomId::parse(parent).is_err() {
+            return Err(SpaceError::InvalidId);
+        }
+        Ok(())
+    }
 }
 impl Default for CreateRoom {
     fn default() -> Self {
@@ -176,6 +220,55 @@ impl Default for CreateRoom {
             encrypted: true,
             parent: None,
         }
+    }
+}
+
+/// A new space: its name, optional topic, and whether anyone may join.
+#[derive(Clone, Default)]
+pub struct CreateSpace {
+    pub name: String,
+    pub topic: String,
+    pub public: bool,
+}
+impl CreateSpace {
+    fn validate(&self) -> Result<(), SpaceError> {
+        if self.name.trim().is_empty() || self.name.chars().count() > 255 {
+            return Err(SpaceError::InvalidId);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod create_space_tests {
+    use super::*;
+    #[test]
+    fn spaces_need_a_name() {
+        let mut draft = CreateSpace::default();
+        assert!(matches!(draft.validate(), Err(SpaceError::InvalidId)));
+        draft.name = "  ".into();
+        assert!(matches!(draft.validate(), Err(SpaceError::InvalidId)));
+        draft.name = "Design team".into();
+        assert!(draft.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+    #[test]
+    fn channels_require_a_valid_parent_before_any_network_work() {
+        let mut draft = CreateRoom {
+            name: "General".into(),
+            ..Default::default()
+        };
+        assert!(matches!(draft.validate(), Err(SpaceError::SpaceRequired)));
+        draft.parent = Some("invalid".into());
+        assert!(matches!(draft.validate(), Err(SpaceError::InvalidId)));
+        draft.parent = Some("!space:example.org".into());
+        assert!(draft.validate().is_ok());
+        draft.name = "  ".into();
+        assert!(matches!(draft.validate(), Err(SpaceError::InvalidId)));
     }
 }
 #[derive(Clone, Default)]
@@ -294,9 +387,24 @@ impl Account {
         })
     }
     pub async fn create_room(&self, draft: CreateRoom) -> Result<String, SpaceError> {
-        if draft.name.trim().is_empty() {
-            return Err(SpaceError::InvalidId);
-        }
+        self.create_channel(draft, CreateKind::Text).await
+    }
+
+    pub async fn create_voice_channel(&self, draft: CreateRoom) -> Result<String, SpaceError> {
+        self.create_channel(draft, CreateKind::Voice).await
+    }
+
+    /// Creates a joined subspace with the same parent permission and linking checks as channels.
+    pub async fn create_subspace(&self, draft: CreateRoom) -> Result<String, SpaceError> {
+        self.create_channel(draft, CreateKind::Space).await
+    }
+
+    async fn create_channel(
+        &self,
+        draft: CreateRoom,
+        kind: CreateKind,
+    ) -> Result<String, SpaceError> {
+        draft.validate()?;
         let _parent_sync = if let Some(id) = &draft.parent {
             Some(
                 self.sync_rooms(vec![RoomId::parse(id).map_err(|_| SpaceError::InvalidId)?])
@@ -329,6 +437,29 @@ impl Account {
         request.name = Some(draft.name.trim().into());
         request.topic = (!draft.topic.trim().is_empty()).then(|| draft.topic.trim().into());
         request.preset = Some(create_room::v3::RoomPreset::PrivateChat);
+        if kind == CreateKind::Space {
+            let mut creation = create_room::v3::CreationContent::new();
+            creation.room_type = Some(matrix_sdk::ruma::room::RoomType::Space);
+            request.creation_content =
+                Some(matrix_sdk::ruma::serde::Raw::new(&creation).map_err(|_| SpaceError::Create)?);
+        }
+        if kind == CreateKind::Voice {
+            let mut creation = create_room::v3::CreationContent::new();
+            creation.room_type = Some(crate::channels::VOICE_ROOM_TYPE.into());
+            request.creation_content =
+                Some(matrix_sdk::ruma::serde::Raw::new(&creation).map_err(|_| SpaceError::Create)?);
+            // No `users` entry for ourselves: room version 12 gives creators
+            // unlimited power and rejects them in `users` (#176), and older
+            // versions already give the creator 100 through the preset.
+            let mut powers = create_room::RoomPowerLevelsContentOverride::new();
+            powers
+                .events
+                .insert(crate::calls::native::MEMBER_EVENT.into(), 0.into());
+            powers.events.insert("m.room.message".into(), 100.into());
+            powers.events.insert("m.room.encrypted".into(), 100.into());
+            request.power_level_content_override =
+                Some(matrix_sdk::ruma::serde::Raw::new(&powers).map_err(|_| SpaceError::Create)?);
+        }
         if let Some(parent) = &parent {
             // Like Element's "visible to space members": anyone in the parent
             // space can join, instead of an invite-only room nobody can enter.
@@ -339,7 +470,7 @@ impl Account {
                 .to_raw_any(),
             );
         }
-        if draft.encrypted {
+        if kind != CreateKind::Space && (draft.encrypted || kind == CreateKind::Voice) {
             request.initial_state.push(
                 InitialStateEvent::with_empty_state_key(
                     RoomEncryptionEventContent::with_recommended_defaults(),
@@ -365,6 +496,74 @@ impl Account {
                 .map_err(|_| SpaceError::ParentLink { room: id.clone() })?;
         }
         Ok(id)
+    }
+    /// Creates a space and returns its ID. Public spaces anyone can join (and
+    /// preview); private ones need an invitation. As in Element, only admins
+    /// post in the space room itself, and members may invite.
+    pub async fn create_space(&self, draft: CreateSpace) -> Result<String, SpaceError> {
+        draft.validate()?;
+        let mut request = create_room::v3::Request::new();
+        request.name = Some(draft.name.trim().into());
+        request.topic = (!draft.topic.trim().is_empty()).then(|| draft.topic.trim().into());
+        request.preset = Some(if draft.public {
+            create_room::v3::RoomPreset::PublicChat
+        } else {
+            create_room::v3::RoomPreset::PrivateChat
+        });
+        let mut creation = create_room::v3::CreationContent::new();
+        creation.room_type = Some(matrix_sdk::ruma::room::RoomType::Space);
+        request.creation_content =
+            Some(matrix_sdk::ruma::serde::Raw::new(&creation).map_err(|_| SpaceError::Create)?);
+        let mut powers = create_room::RoomPowerLevelsContentOverride::new();
+        powers.events_default = Some(100.into());
+        powers.invite = Some(0.into());
+        request.power_level_content_override =
+            Some(matrix_sdk::ruma::serde::Raw::new(&powers).map_err(|_| SpaceError::Create)?);
+        let room = self
+            .client
+            .create_room(request)
+            .await
+            .map_err(|_| SpaceError::Create)?;
+        Ok(room.room_id().to_string())
+    }
+    /// Leaves one joined room or direct message. The room list updates through sync.
+    pub async fn leave_room(&self, room_id: &str) -> Result<(), SpaceError> {
+        let room_id =
+            matrix_sdk::ruma::RoomId::parse(room_id).map_err(|_| SpaceError::InvalidId)?;
+        let room = self
+            .client
+            .get_room(&room_id)
+            .ok_or(SpaceError::Unavailable)?;
+        room.leave().await.map_err(|_| SpaceError::Leave)
+    }
+    /// Invites one user to a room this account is in. The room's power levels
+    /// decide who may invite; `InviteDenied` reports a missing permission.
+    pub async fn invite_user(&self, room_id: &str, user_id: &str) -> Result<(), SpaceError> {
+        let user = UserId::parse(user_id.trim()).map_err(|_| SpaceError::InvalidId)?;
+        let room_id =
+            matrix_sdk::ruma::RoomId::parse(room_id).map_err(|_| SpaceError::InvalidId)?;
+        let room = self
+            .client
+            .get_room(&room_id)
+            .ok_or(SpaceError::Unavailable)?;
+        // A known member who lacks the invite power level gets a clear answer
+        // without a round trip; otherwise the server decides.
+        if let Some(me) = self.client.user_id()
+            && let Ok(Some(member)) = room.get_member_no_sync(me).await
+            && !member.can_invite()
+        {
+            return Err(SpaceError::InviteDenied);
+        }
+        room.invite_user_by_id(&user).await.map_err(|error| {
+            if error
+                .as_client_api_error()
+                .is_some_and(|e| e.status_code == matrix_sdk::reqwest::StatusCode::FORBIDDEN)
+            {
+                SpaceError::InviteDenied
+            } else {
+                SpaceError::InviteFailed
+            }
+        })
     }
     pub async fn start_dm(&self, id: &str) -> Result<String, SpaceError> {
         let user = UserId::parse(id).map_err(|_| SpaceError::InvalidId)?;

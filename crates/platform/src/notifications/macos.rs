@@ -64,9 +64,11 @@ define_class!(
                 _ => NotificationAction::Open,
             };
             if is_default || action != NotificationAction::Open {
+                let waiting = live.is_some();
                 let delivered = live.is_some_and(|(sender, target)| {
                     sender.send(NotificationResponse { target, action }).is_ok()
                 });
+                tracing::info!(name: "notification_response", waiting, delivered);
                 if !delivered {
                     let info = request.content().userInfo();
                     let key = NSString::from_str(PAYLOAD_KEY);
@@ -93,7 +95,7 @@ pub(super) fn initialize() {
         return;
     }
     static DELEGATE: OnceLock<Retained<NotificationDelegate>> = OnceLock::new();
-    DELEGATE.get_or_init(|| {
+    let delegate = DELEGATE.get_or_init(|| {
         let accept = UNNotificationAction::actionWithIdentifier_title_options(
             &NSString::from_str("twayblade.call.accept"),
             &NSString::from_str("Accept"),
@@ -113,11 +115,12 @@ pub(super) fn initialize() {
             );
         UNUserNotificationCenter::currentNotificationCenter()
             .setNotificationCategories(&objc2_foundation::NSSet::from_slice(&[&*category]));
-        let delegate = NotificationDelegate::new();
-        UNUserNotificationCenter::currentNotificationCenter()
-            .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        delegate
+        NotificationDelegate::new()
     });
+    // Set on every call: GPUI installs its own delegate when GPUI Kit
+    // initialises, which would otherwise swallow every click.
+    UNUserNotificationCenter::currentNotificationCenter()
+        .setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
 }
 fn begin_permission_read() -> oneshot::Receiver<Permission> {
     let (tx, rx) = oneshot::channel();
@@ -197,6 +200,25 @@ fn begin_notify(
     content.setBody(&NSString::from_str(&notification.body));
     if notification.sound {
         content.setSound(Some(&UNNotificationSound::defaultSound()));
+    }
+    if let Some(path) = notification.image.as_deref().and_then(super::image_file) {
+        let url =
+            objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        // SAFETY: no options dictionary is passed (its untyped values are the
+        // only unchecked part); the URL is a file this process just wrote.
+        let attachment = unsafe {
+            UNNotificationAttachment::attachmentWithIdentifier_URL_options_error(
+                &NSString::from_str("avatar"),
+                &url,
+                None,
+            )
+        };
+        match attachment {
+            Ok(attachment) => content.setAttachments(&NSArray::from_slice(&[&*attachment])),
+            Err(_) => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
     if let Some(launch) = &notification.launch {
         let key = NSString::from_str(PAYLOAD_KEY);
@@ -287,5 +309,17 @@ pub async fn set_badge(count: u64) -> Result<(), NotificationError> {
     Ok(())
 }
 pub fn open_settings() -> Result<(), NotificationError> {
-    std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=com.twayblade.desktop.development").spawn().map(|_|()).map_err(|_|NotificationError)
+    // The running bundle's own identifier: release and development builds
+    // have separate entries in System Settings.
+    let id = objc2_foundation::NSBundle::mainBundle()
+        .bundleIdentifier()
+        .map(|id| id.to_string())
+        .ok_or(NotificationError)?;
+    std::process::Command::new("/usr/bin/open")
+        .arg(format!(
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id={id}"
+        ))
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| NotificationError)
 }

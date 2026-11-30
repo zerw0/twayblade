@@ -322,6 +322,13 @@ impl Security {
         Ok(())
     }
 
+    /// Ask every other signed-in device of this account at once; whichever
+    /// one accepts continues the emoji comparison.
+    pub async fn request_self_verification(&self) -> Result<(), SecurityError> {
+        let own = self.client.user_id().ok_or(SecurityError::Unavailable)?;
+        self.request_user_verification(own.to_string()).await
+    }
+
     /// Verify another user's identity (SAS emoji), shown in the same flow UI.
     pub async fn request_user_verification(&self, user: String) -> Result<(), SecurityError> {
         let user = matrix_sdk::ruma::OwnedUserId::try_from(user)
@@ -609,6 +616,7 @@ fn set_request(
                 }
                 VerificationRequestState::Done => {
                     publish_phase(&updates, request.flow_id(), VerificationPhase::Done);
+                    after_verification(&client, &updates).await;
                     return;
                 }
                 VerificationRequestState::Cancelled(_) => {
@@ -655,8 +663,7 @@ async fn watch_sas(
         let cancelled = phase == VerificationPhase::Cancelled;
         publish_phase(&updates, &id, phase);
         if done {
-            let _ = Security::download_keys_for_client(&client).await;
-            let _ = refresh(&client, &updates, true).await;
+            after_verification(&client, &updates).await;
             return;
         }
         if cancelled {
@@ -668,6 +675,29 @@ async fn watch_sas(
         state = next;
     }
 }
+/// Waits between server checks after a verification finishes: the other
+/// device uploads its signature for this one only after its own Done.
+const VERIFIED_RETRIES: [std::time::Duration; 4] = [
+    std::time::Duration::ZERO,
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(10),
+];
+
+/// Publishes the new verified state first, so the prompt and notice clear at
+/// once, and only then downloads backed-up keys, which can take minutes.
+async fn after_verification(client: &Client, updates: &watch::Sender<SecuritySnapshot>) {
+    for wait in VERIFIED_RETRIES {
+        tokio::time::sleep(wait).await;
+        if refresh(client, updates, true).await.is_ok() && updates.borrow().verified {
+            break;
+        }
+    }
+    if Security::download_keys_for_client(client).await.is_ok() {
+        let _ = refresh(client, updates, false).await;
+    }
+}
+
 impl Security {
     async fn download_keys_for_client(client: &Client) -> Result<(), SecurityError> {
         let backups = client.encryption().backups();

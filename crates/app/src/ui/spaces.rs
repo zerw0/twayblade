@@ -15,7 +15,7 @@ use gpui_kit::{
     },
     *,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use twayblade_core::space_actions::{
     CreateRoom, DirectoryRoom, DirectorySnapshot, JoinAccess, LeaveCandidate,
 };
@@ -27,12 +27,43 @@ pub(crate) enum ManageKind {
     Create,
     Dm,
     JoinSpace,
+    /// Invite someone to this room (room ID).
+    InviteMember(String),
+    /// Leave this room or direct message (room ID).
+    LeaveRoom(String),
+    /// Share your matrix.to link so someone can message you.
+    InviteContact,
+    /// Confirm signing the open account out of this device.
+    SignOut,
+    /// Set or change your status message.
+    StatusMessage,
+    /// Public rooms of your server or a large public homeserver.
+    Explore,
+    /// Create a poll in this room (room ID) (#181).
+    CreatePoll(String),
+    /// Pick a sticker to send in this room (room ID) (#183).
+    Stickers(String),
+    /// Create a new space.
+    CreateSpace,
 }
 impl ManageKind {
     /// Short forms open as a small centred dialog; browsing and leaving keep
     /// the full conversation area because they list many rooms.
     pub fn is_dialog(&self) -> bool {
-        matches!(self, Self::Create | Self::Dm | Self::JoinSpace)
+        matches!(
+            self,
+            Self::Create
+                | Self::Dm
+                | Self::JoinSpace
+                | Self::InviteMember(_)
+                | Self::LeaveRoom(_)
+                | Self::InviteContact
+                | Self::SignOut
+                | Self::StatusMessage
+                | Self::CreatePoll(_)
+                | Self::Stickers(_)
+                | Self::CreateSpace
+        )
     }
 }
 pub(crate) struct Management {
@@ -47,7 +78,31 @@ pub(crate) struct Management {
     pub name: Entity<InputState>,
     pub topic: Entity<InputState>,
     pub encrypted: bool,
+    pub voice_channel: bool,
+    /// Create Space: anyone can join (else invitation only).
+    pub public: bool,
+    pub subspace: bool,
     pub parent: Option<String>,
+    /// The dialog sheet: Tab stays inside it while it is open.
+    pub focus: FocusHandle,
+    /// The contact link was copied; the button says so until the dialog closes.
+    pub copied: bool,
+    pub parent_from_context: bool,
+    /// Create Poll (#181): one field per answer, and whether results show
+    /// before the poll ends.
+    pub poll_answers: Vec<Entity<InputState>>,
+    pub poll_disclosed: bool,
+    /// Stickers: the packs, once loaded.
+    pub sticker_packs: Option<Vec<twayblade_core::stickers::StickerPack>>,
+    /// Space home: subspaces shown open, their loaded rooms, and the ones
+    /// still loading or failed.
+    pub expanded: HashSet<String>,
+    pub children: HashMap<String, DirectorySnapshot>,
+    pub loading: HashSet<String>,
+    pub failed: HashSet<String>,
+    /// The full page a dialog opened over (Invite on the space home), shown
+    /// again when the dialog closes.
+    pub behind: Option<Box<Management>>,
     /// Create Room: an information channel of blocks rather than a chat.
     pub info_channel: bool,
 }
@@ -58,6 +113,22 @@ impl MatrixApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_management_inner(kind, true, window, cx);
+    }
+
+    pub(crate) fn open_management_inner(
+        &mut self,
+        kind: ManageKind,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.current_nav_page();
+        let is_dialog = kind.is_dialog();
+        if !is_dialog {
+            self.pending_history_thread = None;
+            self.search_open = false;
+        }
         self.close_viewer(window, cx);
         self.close_thread(cx);
         self.close_profile(cx);
@@ -69,13 +140,29 @@ impl MatrixApp {
             .as_ref()
             .and_then(|p| p.directory.as_ref().map(|d| d.space.clone()))
             .or_else(|| self.navigation.selected_space.clone())
-            .filter(|id| {
+            .filter(|id| self.snapshot.spaces.iter().any(|s| &s.id == id));
+        // The status dialog opens on the current status, ready to edit.
+        let current_status = matches!(kind, ManageKind::StatusMessage)
+            .then(|| {
                 self.snapshot
-                    .spaces
-                    .iter()
-                    .any(|s| &s.id == id && s.can_add_rooms)
-            });
-        let name = cx.new(|cx| InputState::new(window, cx));
+                    .own_presence
+                    .as_ref()
+                    .and_then(|presence| presence.status_msg.clone())
+            })
+            .flatten()
+            .unwrap_or_default();
+        let name = cx.new(|cx| {
+            let input = InputState::new(window, cx);
+            match kind {
+                ManageKind::StatusMessage => input
+                    .placeholder("What are you up to?")
+                    .default_value(current_status),
+                ManageKind::Explore => input.placeholder("Search rooms by name or topic"),
+                ManageKind::CreatePoll(_) => input.placeholder("Ask a question"),
+                ManageKind::Directory(_) => input.placeholder("Search"),
+                _ => input,
+            }
+        });
         let topic = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = [&name, &topic]
             .into_iter()
@@ -83,7 +170,19 @@ impl MatrixApp {
                 cx.subscribe_in(
                     input,
                     window,
-                    |_, _, _: &gpui_kit::component::input::InputEvent, _, cx| cx.notify(),
+                    |this, _, event: &gpui_kit::component::input::InputEvent, window, cx| {
+                        // Explore searches the directory as you type; the
+                        // backend debounces and drops superseded queries.
+                        if matches!(event, gpui_kit::component::input::InputEvent::Change)
+                            && this
+                                .management
+                                .as_ref()
+                                .is_some_and(|page| matches!(page.kind, ManageKind::Explore))
+                        {
+                            this.explore_search(window, cx);
+                        }
+                        cx.notify()
+                    },
                 )
             })
             .collect();
@@ -94,6 +193,14 @@ impl MatrixApp {
                 HashSet::from([id.clone()]),
             ),
             _ => (None, HashSet::new()),
+        };
+        let behind = if is_dialog {
+            self.management
+                .take()
+                .filter(|page| !page.kind.is_dialog())
+                .map(Box::new)
+        } else {
+            None
         };
         self.management = Some(Management {
             _subscriptions: subscriptions,
@@ -111,9 +218,45 @@ impl MatrixApp {
             name,
             topic,
             encrypted: true,
+            public: false,
+            voice_channel: false,
+            subspace: false,
+            parent_from_context: initial_parent.is_some(),
             parent: initial_parent,
+            focus: cx.focus_handle(),
+            copied: false,
+            poll_answers: Vec::new(),
+            poll_disclosed: true,
+            sticker_packs: None,
+            expanded: HashSet::new(),
+            children: HashMap::new(),
+            loading: HashSet::new(),
+            failed: HashSet::new(),
+            behind,
             info_channel: false,
         });
+        // Dialogs with a text field start in it, so typing works at once. The
+        // leave confirmation starts on the sheet itself, not on its
+        // destructive button, so Return alone never leaves a room.
+        if let Some(page) = &self.management {
+            match page.kind {
+                ManageKind::Create
+                | ManageKind::Dm
+                | ManageKind::JoinSpace
+                | ManageKind::InviteMember(_)
+                | ManageKind::StatusMessage
+                | ManageKind::CreatePoll(_)
+                | ManageKind::CreateSpace
+                | ManageKind::Explore => page.name.update(cx, |state, cx| state.focus(window, cx)),
+                ManageKind::LeaveRoom(_) | ManageKind::InviteContact | ManageKind::SignOut => {
+                    page.focus.focus(window, cx)
+                }
+                _ => {}
+            }
+        }
+        if record_history && !is_dialog {
+            self.record_history(before);
+        }
         if self.preview {
             if let Some(page) = &mut self.management {
                 match &page.kind {
@@ -121,11 +264,16 @@ impl MatrixApp {
                         page.directory = Some(DirectorySnapshot {
                             space: id.clone(),
                             name: "Design team".into(),
+                            topic: Some("Product design, research and critique".into()),
+                            members: 24,
+                            access: JoinAccess::Invite,
+                            avatar: None,
                             rooms: vec![
                                 DirectoryRoom {
                                     id: "general".into(),
                                     name: "General".into(),
                                     joined: true,
+                                    members: 24,
                                     access: JoinAccess::Public,
                                     ..Default::default()
                                 },
@@ -134,6 +282,7 @@ impl MatrixApp {
                                     name: "Research lab".into(),
                                     topic: Some("Experiments and early ideas".into()),
                                     suggested: true,
+                                    members: 8,
                                     access: JoinAccess::Public,
                                     ..Default::default()
                                 },
@@ -141,19 +290,24 @@ impl MatrixApp {
                                     id: "sample-private".into(),
                                     name: "Private planning".into(),
                                     access: JoinAccess::Invite,
+                                    members: 3,
                                     ..Default::default()
                                 },
                                 DirectoryRoom {
                                     id: "sample-restricted".into(),
                                     name: "Members lounge".into(),
                                     access: JoinAccess::Restricted,
+                                    members: 17,
                                     ..Default::default()
                                 },
                                 DirectoryRoom {
                                     id: "sample-nested".into(),
                                     name: "Product team".into(),
                                     space: true,
+                                    joined: true,
                                     access: JoinAccess::Public,
+                                    members: 15,
+                                    children: 2,
                                     ..Default::default()
                                 },
                             ],
@@ -228,16 +382,28 @@ impl MatrixApp {
                         if let Some(joining) = joining
                             && let Some(directory) = &mut page.directory
                         {
-                            if let Some(room) = directory.rooms.iter_mut().find(|r| r.id == joining)
+                            for room in directory
+                                .rooms
+                                .iter_mut()
+                                .chain(page.children.values_mut().flat_map(|c| c.rooms.iter_mut()))
+                                .filter(|r| r.id == joining)
                             {
                                 room.joined = true;
                                 room.invited = false;
                             }
                         } else {
-                            let space = matches!(page.kind, ManageKind::JoinSpace);
+                            let space = matches!(
+                                page.kind,
+                                ManageKind::JoinSpace | ManageKind::CreateSpace
+                            );
+                            if matches!(page.kind, ManageKind::Dm) {
+                                this.navigation.selected_space = None;
+                            } else if matches!(page.kind, ManageKind::Create) {
+                                this.navigation.selected_space = page.parent.clone();
+                            }
                             this.management = None;
                             if space {
-                                this.navigation.selected_space = Some(id);
+                                this.select_space(Some(id), window, cx);
                             } else {
                                 this.select_room(id, window, cx);
                             }
@@ -251,7 +417,17 @@ impl MatrixApp {
                                 .into();
                     }
                     Ok(SpaceOutcome::Done) => {
-                        this.management = None;
+                        if matches!(page.kind, ManageKind::Create) && page.subspace {
+                            this.navigation.selected_space = page.parent.clone();
+                            this.status = "Subspace created.".into();
+                        }
+                        if matches!(page.kind, ManageKind::InviteMember(_)) {
+                            this.status = "Invitation sent.".into();
+                        }
+                        if matches!(page.kind, ManageKind::LeaveRoom(_)) {
+                            this.status = "You left the room.".into();
+                        }
+                        this.close_management_page(window, cx);
                     }
                     Err(error) => page.status = error.to_string(),
                 }
@@ -355,17 +531,32 @@ impl MatrixApp {
         section.into_any_element()
     }
 
-    pub fn management_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let page = self.management.as_ref().expect("management page");
-        let title = match &page.kind {
-            ManageKind::Directory(_) => "Browse Rooms",
+    /// The heading of a management page or dialog, also its accessible name.
+    pub fn management_title(kind: &ManageKind) -> &'static str {
+        match kind {
+            ManageKind::Directory(_) => "Space Home",
             ManageKind::Leave(_) => "Leave Space",
-            ManageKind::Create => "Create Room",
+            ManageKind::Create => "Create Channel",
             ManageKind::Dm => "Start a Direct Message",
             ManageKind::JoinSpace => "Join a Space",
-        };
+            ManageKind::InviteMember(_) => "Invite People",
+            ManageKind::LeaveRoom(_) => "Leave Room",
+            ManageKind::InviteContact => "Invite a Contact",
+            ManageKind::SignOut => "Sign Out",
+            ManageKind::StatusMessage => "Status Message",
+            ManageKind::CreatePoll(_) => "Create Poll",
+            ManageKind::Stickers(_) => "Stickers",
+            ManageKind::Explore => "Explore Rooms",
+            ManageKind::CreateSpace => "Create Space",
+        }
+    }
+
+    pub fn management_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let page = self.management.as_ref().expect("management page");
+        let title = Self::management_title(&page.kind);
         let mut body = v_flex()
             .id("management-body")
+            .items_start()
             .flex_1()
             .min_h_0()
             .p(px(20.))
@@ -374,113 +565,7 @@ impl MatrixApp {
         match &page.kind {
             ManageKind::Directory(space) => {
                 if let Some(data) = &page.directory {
-                    body = body.child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(data.name.clone()),
-                    );
-                    if self
-                        .snapshot
-                        .spaces
-                        .iter()
-                        .any(|s| s.id == *space && s.can_add_rooms)
-                    {
-                        body = body.child(
-                            Button::new("directory-create-room")
-                                .small()
-                                .self_start()
-                                .label("Create Room…")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_management(ManageKind::Create, window, cx)
-                                })),
-                        );
-                    }
-                    for room in &data.rooms {
-                        let id = room.id.clone();
-                        let via = room.via.clone();
-                        let directory_id = id.clone();
-                        let mut row = h_flex()
-                            .gap(px(12.))
-                            .py(px(8.))
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(room.name.clone()),
-                                    )
-                                    .when_some(room.topic.clone(), |v, topic| {
-                                        v.child(
-                                            div()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .truncate()
-                                                .child(topic),
-                                        )
-                                    })
-                                    .child(div().text_color(cx.theme().muted_foreground).child(
-                                        if room.suggested {
-                                            "Suggested"
-                                        } else {
-                                            match room.access {
-                                                JoinAccess::Restricted => "Restricted membership",
-                                                JoinAccess::Invite => "Invitation required",
-                                                JoinAccess::Unknown => "Access unavailable",
-                                                JoinAccess::Public => {
-                                                    if room.space {
-                                                        "Space"
-                                                    } else {
-                                                        "Room"
-                                                    }
-                                                }
-                                            }
-                                        },
-                                    )),
-                            );
-                        if room.joined {
-                            row = row.child(
-                                div()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Joined"),
-                            );
-                        } else if room.invited
-                            || matches!(room.access, JoinAccess::Public | JoinAccess::Restricted)
-                        {
-                            row = row.child(
-                                Button::new(SharedString::from(format!("join-{id}")))
-                                    .small()
-                                    .label("Join")
-                                    .disabled(self.preview || page.busy)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.run_space_action(
-                                            SpaceAction::Join(id.clone(), via.clone()),
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                            );
-                        }
-                        if room.space {
-                            row = row.child(
-                                Button::new(SharedString::from(format!("browse-{directory_id}")))
-                                    .ghost()
-                                    .small()
-                                    .label("Browse")
-                                    .disabled(page.busy)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_management(
-                                            ManageKind::Directory(directory_id.clone()),
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                            );
-                        }
-                        body = body.child(row);
-                    }
+                    body = body.child(self.space_home(page, space, data, cx));
                     if data.inaccessible > 0 {
                         body = body.child(div().text_color(cx.theme().muted_foreground).child(
                             format!(
@@ -520,6 +605,7 @@ impl MatrixApp {
                         let id = space.clone();
                         body = body.child(
                             Button::new("directory-retry")
+                                .icon(assets::IconName::RefreshCw)
                                 .small()
                                 .self_start()
                                 .label("Try Again")
@@ -652,13 +738,23 @@ impl MatrixApp {
                         }))
                 };
                 body = body
-                    .child("Room name")
-                    .child(Input::new(&page.name).aria_label("Room name"))
-                    .child("Topic (optional)")
-                    .child(Input::new(&page.topic).aria_label("Room topic"))
-                    .child("Type")
+                    .child("Name")
                     .child(
+                        div()
+                            .w_full()
+                            .child(Input::new(&page.name).aria_label("Name")),
+                    )
+                    .child("Topic (optional)")
+                    .child(
+                        div()
+                            .w_full()
+                            .child(Input::new(&page.topic).aria_label("Room topic")),
+                    );
+                // Chat or information channel, for text channels only.
+                if !page.voice_channel && !page.subspace {
+                    body = body.child("Type").child(
                         h_flex()
+                            .w_full()
                             .gap(px(8.))
                             .items_stretch()
                             .child(kind(
@@ -676,81 +772,482 @@ impl MatrixApp {
                                 true,
                             )),
                     );
-                if page.info_channel {
-                    body = body.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Information channels can't be created on a server from Twayblade yet."),
-                    );
+                    if page.info_channel {
+                        body = body.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Information channels can't be created on a server from Twayblade yet."),
+                        );
+                    }
                 }
                 body = body.child(
-                    Button::new("room-encryption")
-                        .outline()
-                        .label("Encrypt messages and files")
-                        .selected(page.encrypted)
-                        .toggled(page.encrypted)
-                        .disabled(page.busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(p) = &mut this.management {
-                                p.encrypted = !p.encrypted;
-                            }
-                            cx.notify();
-                        })),
+                    h_flex()
+                        .justify_between()
+                        .gap(px(12.))
+                        .py(px(4.))
+                        .child("Voice channel")
+                        .child(
+                            switch::Switch::new("voice-channel-kind")
+                                .accessibility_label("Voice channel")
+                                .checked(page.voice_channel)
+                                .color(cx.theme().primary)
+                                .disabled(page.busy)
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(page) = &mut this.management {
+                                        page.voice_channel = *checked;
+                                        if page.voice_channel {
+                                            page.subspace = false;
+                                            page.encrypted = true;
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                 );
-                body = body.child("Space (optional)").child(
-                    Button::new("parent-home")
-                        .ghost()
-                        .label("No space")
-                        .selected(page.parent.is_none())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(p) = &mut this.management {
-                                p.parent = None;
-                            }
-                            cx.notify();
-                        })),
+                body = body.child(
+                    h_flex()
+                        .justify_between()
+                        .gap(px(12.))
+                        .py(px(4.))
+                        .child("Subspace")
+                        .child(
+                            switch::Switch::new("create-subspace")
+                                .accessibility_label("Subspace")
+                                .checked(page.subspace)
+                                .color(cx.theme().primary)
+                                .disabled(page.busy)
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(page) = &mut this.management {
+                                        page.subspace = *checked;
+                                        if page.subspace {
+                                            page.voice_channel = false;
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                 );
-                for space in self.snapshot.spaces.iter().filter(|s| s.can_add_rooms) {
-                    let id = space.id.clone();
+                if !page.voice_channel && !page.subspace {
                     body = body.child(
-                        Button::new(SharedString::from(format!("parent-{id}")))
-                            .ghost()
-                            .label(space.name.clone())
-                            .selected(page.parent.as_ref() == Some(&space.id))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(p) = &mut this.management {
-                                    p.parent = Some(id.clone());
-                                }
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .justify_between()
+                            .gap(px(12.))
+                            .py(px(4.))
+                            .child("Encrypt messages and files")
+                            .child(
+                                switch::Switch::new("room-encryption")
+                                    .accessibility_label("Encrypt messages and files")
+                                    .checked(page.encrypted)
+                                    .color(cx.theme().primary)
+                                    .disabled(page.busy)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        if let Some(page) = &mut this.management {
+                                            page.encrypted = *checked;
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
                     );
+                }
+                // The creating space is fixed by the place the form was opened.
+                // A picker is only needed for the global keyboard entry point.
+                if !page.parent_from_context {
+                    body = body.child("Choose a space");
+                    // Keep joined spaces selectable even when cached permission
+                    // metadata is incomplete. Core refreshes state and enforces
+                    // creation permissions before sending any create request.
+                    for space in &self.snapshot.spaces {
+                        let id = space.id.clone();
+                        body = body.child(
+                            Button::new(SharedString::from(format!("parent-{id}")))
+                                .ghost()
+                                .label(space.name.clone())
+                                .selected(page.parent.as_ref() == Some(&space.id))
+                                .when(page.parent.as_ref() == Some(&space.id), |button| {
+                                    button
+                                        .bg(cx.theme().primary)
+                                        .border_color(cx.theme().primary)
+                                        .text_color(cx.theme().primary_foreground)
+                                })
+                                .disabled(page.busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) = &mut this.management {
+                                        p.parent = Some(id.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        );
+                    }
                 }
                 let name = page.name.clone();
                 let topic = page.topic.clone();
                 let parent = page.parent.clone();
                 let encrypted = page.encrypted;
+                let voice_channel = page.voice_channel;
+                let subspace = page.subspace;
                 body = body.child(
                     Button::new("create-room-submit")
                         .primary()
-                        .label("Create Room")
+                        .label(if subspace {
+                            "Create Subspace"
+                        } else if voice_channel {
+                            "Create Voice Channel"
+                        } else {
+                            "Create Text Channel"
+                        })
                         .disabled(
                             self.preview
                                 || page.busy
-                                || page.info_channel
-                                || page.name.read(cx).value().trim().is_empty(),
+                                || (page.info_channel && !voice_channel && !subspace)
+                                || page.name.read(cx).value().trim().is_empty()
+                                || parent.is_none(),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            let draft = CreateRoom {
+                                name: name.read(cx).value().to_string(),
+                                topic: topic.read(cx).value().to_string(),
+                                encrypted,
+                                parent: parent.clone(),
+                            };
                             this.run_space_action(
-                                SpaceAction::Create(CreateRoom {
-                                    name: name.read(cx).value().to_string(),
-                                    topic: topic.read(cx).value().to_string(),
-                                    encrypted,
-                                    parent: parent.clone(),
-                                }),
+                                if subspace {
+                                    SpaceAction::CreateSubspace(draft)
+                                } else if voice_channel {
+                                    SpaceAction::CreateVoice(draft)
+                                } else {
+                                    SpaceAction::Create(draft)
+                                },
                                 window,
                                 cx,
                             )
                         })),
+                );
+            }
+            ManageKind::LeaveRoom(room) => {
+                let room = room.clone();
+                body = body
+                    .child("You will stop receiving messages from this conversation. You can rejoin a public room later; private rooms need a new invitation.")
+                    .child(
+                        Button::new("leave-room-confirm")
+                            .danger()
+                            .icon(gpui_kit::assets::IconName::LogOut)
+                            .label("Leave")
+                            .disabled(self.preview || page.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.run_space_action(
+                                    SpaceAction::LeaveRoom(room.clone()),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+            }
+            ManageKind::SignOut => {
+                let security = &self.snapshot.security;
+                let others = self.snapshot.accounts.len() > 1;
+                let mut text = format!(
+                    "{} will be signed out of this device, and its messages and encryption keys will be removed from this computer.",
+                    self.snapshot.user_id
+                );
+                if security.ready && !security.backup_exists {
+                    text.push_str(" Secure backup is off: encrypted history you can’t read on another device will be lost. Set up backup in Settings › Security first.");
+                }
+                if others {
+                    text.push_str(" Your other accounts stay signed in.");
+                }
+                body = body.child(text).child(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("sign-out-cancel")
+                                .ghost()
+                                .label("Cancel")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.management = None;
+                                    this.restore_focus(window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("sign-out-confirm")
+                                .danger()
+                                .icon(gpui_kit::assets::IconName::LogOut)
+                                .label("Sign Out")
+                                .disabled(self.preview || self.busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.management = None;
+                                    this.logout(window, cx);
+                                })),
+                        ),
+                );
+            }
+            ManageKind::InviteContact => {
+                let user = self.snapshot.user_id.clone();
+                let link = contact_link(&user);
+                let copied = page.copied;
+                let copy = link.clone();
+                body = body
+                    .child("Send this link to someone you want to talk to. It opens in any Matrix app, such as Element, and starts a conversation with you.")
+                    .child(
+                        v_flex()
+                            .id("contact-link")
+                            .w_full()
+                            .gap(px(2.))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary.opacity(0.4))
+                            .child(div().font_weight(FontWeight::MEDIUM).child(user.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(link.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("contact-dm")
+                                    .ghost()
+                                    .label("Start a Direct Message…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_management(ManageKind::Dm, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("contact-copy")
+                                    .primary()
+                                    // Same width for "Copy Link" and "Copied",
+                                    // so the row doesn't shift when it changes.
+                                    .min_w(px(112.))
+                                    .icon(if copied {
+                                        assets::IconName::Check
+                                    } else {
+                                        assets::IconName::Copy
+                                    })
+                                    .label(if copied { "Copied" } else { "Copy Link" })
+                                    .disabled(user.is_empty())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy.clone(),
+                                        ));
+                                        if let Some(page) = &mut this.management {
+                                            page.copied = true;
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+            }
+            ManageKind::InviteMember(room) => {
+                let room = room.clone();
+                let input = page.name.clone();
+                body = body
+                    .child("Matrix ID (for example, @name:example.org)")
+                    .child(
+                        div()
+                            .w_full()
+                            .child(Input::new(&page.name).aria_label("Matrix ID")),
+                    )
+                    .child(self.people_suggestions(
+                        page.name.read(cx).value().as_ref(),
+                        Some(&room),
+                        cx,
+                    ))
+                    .child(
+                        Button::new("invite-submit")
+                            .primary()
+                            .label("Send Invitation")
+                            .disabled(
+                                self.preview
+                                    || page.busy
+                                    || page.name.read(cx).value().trim().is_empty(),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let user = input.read(cx).value().trim().to_owned();
+                                this.run_space_action(
+                                    SpaceAction::InviteMember(room.clone(), user),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+            }
+            ManageKind::Explore => {
+                body = body.child(self.explore_body(cx));
+            }
+            ManageKind::CreatePoll(_) => {
+                body = body.child(self.poll_dialog(page, cx));
+            }
+            ManageKind::Stickers(_) => {
+                body = body.child(self.sticker_dialog(page, cx));
+            }
+            ManageKind::CreateSpace => {
+                let public = page.public;
+                let choice =
+                    |id: &'static str, label: &'static str, detail: &'static str, value: bool| {
+                        let selected = public == value;
+                        Button::new(id)
+                            .ghost()
+                            .w_full()
+                            .h_auto()
+                            .py(px(8.))
+                            .px(px(10.))
+                            .justify_start()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(if selected {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().border
+                            })
+                            .selected(selected)
+                            .accessibility_label(format!("{label}: {detail}"))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .items_start()
+                                    .text_left()
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(detail),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(page) = &mut this.management {
+                                    page.public = value;
+                                }
+                                cx.notify();
+                            }))
+                    };
+                let name = page.name.clone();
+                let topic = page.topic.clone();
+                body = body
+                    .child("Name")
+                    .child(
+                        div()
+                            .w_full()
+                            .child(Input::new(&page.name).aria_label("Space name")),
+                    )
+                    .child("Description (optional)")
+                    .child(
+                        div()
+                            .w_full()
+                            .child(Input::new(&page.topic).aria_label("Space description")),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .id("space-access")
+                            .gap(px(6.))
+                            .role(Role::RadioGroup)
+                            .aria_label("Who can join")
+                            .child(choice(
+                                "space-private",
+                                "Private",
+                                "Only people you invite can join.",
+                                false,
+                            ))
+                            .child(choice(
+                                "space-public",
+                                "Public",
+                                "Anyone can find and join it.",
+                                true,
+                            )),
+                    )
+                    .child(
+                        Button::new("create-space-submit")
+                            .primary()
+                            .label("Create Space")
+                            .disabled(
+                                self.preview
+                                    || page.busy
+                                    || page.name.read(cx).value().trim().is_empty(),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let draft = twayblade_core::space_actions::CreateSpace {
+                                    name: name.read(cx).value().trim().to_owned(),
+                                    topic: topic.read(cx).value().trim().to_owned(),
+                                    public: this
+                                        .management
+                                        .as_ref()
+                                        .is_some_and(|page| page.public),
+                                };
+                                this.run_space_action(SpaceAction::CreateSpace(draft), window, cx);
+                            })),
+                    );
+            }
+            ManageKind::StatusMessage => {
+                use twayblade_core::presence::State;
+                let length = page.name.read(cx).value().trim().chars().count();
+                let too_long = length > STATUS_LIMIT;
+                body = body
+                    .child("Shown next to your name to people who share a room with you.")
+                    .child(
+                        div()
+                            .w_full()
+                            .child(Input::new(&page.name).aria_label("Status message")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(if too_long {
+                                crate::theme::palette(cx).error
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(format!("{length} / {STATUS_LIMIT}")),
+                    );
+                let had_status = self
+                    .snapshot
+                    .own_presence
+                    .as_ref()
+                    .is_some_and(|presence| presence.status_msg.is_some());
+                let state = self
+                    .snapshot
+                    .own_presence
+                    .as_ref()
+                    .map_or(State::Online, |presence| presence.state);
+                let input = page.name.clone();
+                body = body.child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("status-save")
+                                .primary()
+                                .label("Save")
+                                .disabled(self.preview || too_long || length == 0)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let text = input.read(cx).value().trim().to_owned();
+                                    this.set_presence(state, Some(text), window, cx);
+                                    this.close_management_page(window, cx);
+                                })),
+                        )
+                        .when(had_status, |row| {
+                            row.child(
+                                Button::new("status-clear")
+                                    .label("Clear")
+                                    .disabled(self.preview)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_presence(state, None, window, cx);
+                                        this.close_management_page(window, cx);
+                                    })),
+                            )
+                        }),
                 );
             }
             ManageKind::Dm | ManageKind::JoinSpace => {
@@ -761,11 +1258,22 @@ impl MatrixApp {
                     } else {
                         "Space ID or alias"
                     })
-                    .child(Input::new(&page.name).aria_label(if dm {
-                        "Matrix ID"
-                    } else {
-                        "Space ID or alias"
-                    }));
+                    .child(
+                        div()
+                            .w_full()
+                            .child(Input::new(&page.name).aria_label(if dm {
+                                "Matrix ID"
+                            } else {
+                                "Space ID or alias"
+                            })),
+                    )
+                    .when(dm, |body| {
+                        body.child(self.people_suggestions(
+                            page.name.read(cx).value().as_ref(),
+                            None,
+                            cx,
+                        ))
+                    });
                 let input = page.name.clone();
                 body = body.child(
                     Button::new("membership-submit")
@@ -828,13 +1336,172 @@ impl MatrixApp {
                             .icon(assets::IconName::X)
                             .accessibility_label("Close")
                             .tooltip("Close · Escape")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.management = None;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_management_page(window, cx);
                             })),
                     ),
             )
             .child(body)
             .into_any_element()
     }
+}
+
+/// Someone you already have a direct conversation with.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct KnownPerson {
+    pub user_id: String,
+    pub name: String,
+    pub avatar: Option<String>,
+    /// Their direct conversation, which Start a Direct Message reopens.
+    pub room: String,
+}
+
+/// People from your direct conversations, most recent first, matching
+/// `filter` (name or Matrix ID, case-insensitive), at most `limit`.
+pub(crate) fn known_people(
+    rooms: &[crate::backend::Room],
+    filter: &str,
+    exclude: &[String],
+    limit: usize,
+) -> Vec<KnownPerson> {
+    let filter = filter.trim().to_lowercase();
+    let mut direct: Vec<_> = rooms
+        .iter()
+        .filter(|room| room.direct && !room.archived)
+        .filter_map(|room| room.partner.as_ref().map(|partner| (room, partner)))
+        .collect();
+    direct.sort_by_key(|(room, _)| std::cmp::Reverse(room.recency));
+    let mut people: Vec<KnownPerson> = Vec::new();
+    for (room, partner) in direct {
+        if people.iter().any(|p| &p.user_id == partner) || exclude.contains(partner) {
+            continue;
+        }
+        if !filter.is_empty()
+            && !room.name.to_lowercase().contains(&filter)
+            && !partner.to_lowercase().contains(&filter)
+        {
+            continue;
+        }
+        people.push(KnownPerson {
+            user_id: partner.clone(),
+            name: room.name.clone(),
+            avatar: room.avatar.clone(),
+            room: room.id.clone(),
+        });
+        if people.len() == limit {
+            break;
+        }
+    }
+    people
+}
+
+impl MatrixApp {
+    /// People you know under the Matrix ID field. In the invite dialog a
+    /// pick fills the field (members of `invite_room` are left out); in
+    /// Start a Direct Message it reopens your conversation with them.
+    fn people_suggestions(
+        &self,
+        filter: &str,
+        invite_room: Option<&String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let exclude: Vec<String> = if invite_room.is_some() {
+            self.snapshot
+                .members
+                .iter()
+                .map(|member| member.user_id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let people = known_people(&self.snapshot.rooms, filter, &exclude, 6);
+        if people.is_empty() {
+            return div().into_any_element();
+        }
+        let muted = cx.theme().muted_foreground;
+        let invite = invite_room.is_some();
+        v_flex()
+            .id("people-suggestions")
+            .role(Role::Group)
+            .aria_label("People you know")
+            .w_full()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child("People you know"),
+            )
+            .children(people.into_iter().map(|person| {
+                let label = if invite {
+                    format!("Invite {} ({})", person.name, person.user_id)
+                } else {
+                    format!("Open your conversation with {}", person.name)
+                };
+                let KnownPerson {
+                    user_id,
+                    name,
+                    avatar,
+                    room,
+                } = person;
+                Button::new(SharedString::from(format!("suggest-{user_id}")))
+                    .ghost()
+                    .w_full()
+                    .h(px(40.))
+                    .px(px(6.))
+                    .justify_start()
+                    .rounded(px(6.))
+                    .accessibility_label(label)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(10.))
+                            .child(self.avatar_image(
+                                avatar.as_deref(),
+                                &user_id,
+                                &name,
+                                28.,
+                                14.,
+                                cx,
+                            ))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().truncate().text_left().child(name))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_left()
+                                            .text_size(px(11.))
+                                            .text_color(muted)
+                                            .child(user_id.clone()),
+                                    ),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if invite {
+                            if let Some(page) = &this.management {
+                                page.name.update(cx, |state, cx| {
+                                    state.set_value(user_id.clone(), window, cx)
+                                });
+                            }
+                        } else {
+                            this.close_management_page(window, cx);
+                            this.select_room(room.clone(), window, cx);
+                        }
+                        cx.notify();
+                    }))
+            }))
+            .into_any_element()
+    }
+}
+
+/// Matches core's presence limit, so Save is disabled before core refuses.
+const STATUS_LIMIT: usize = 256;
+
+/// A matrix.to link to a user, the address every Matrix client opens.
+pub(crate) fn contact_link(user: &str) -> String {
+    format!("https://matrix.to/#/{user}")
 }

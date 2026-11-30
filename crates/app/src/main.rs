@@ -1,4 +1,7 @@
 #![recursion_limit = "512"]
+// Release builds start without a console window on Windows; diagnostics go to
+// the log file. Debug builds keep the console for development output.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 extern crate gpui_kit as gpui;
 
 mod app;
@@ -19,12 +22,24 @@ use app::{
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
+/// The reverse-DNS ID shared by the desktop entry, AppStream data and icons.
+pub(crate) const APP_ID: &str = "com.twayblade.desktop";
+
 fn main() {
     if twayblade_platform::diagnostics::init().is_err() {
         eprintln!("Diagnostics could not start; logging is disabled.");
     }
     let args: Vec<_> = std::env::args().collect();
     let preview = args.iter().any(|arg| arg.starts_with("--preview"));
+    model::set_showcase(preview && args.iter().any(|arg| arg == "--preview-showcase"));
+    if let Some(png) = args
+        .iter()
+        .position(|arg| arg == "--preview-showcase-image")
+        .and_then(|ix| args.get(ix + 1))
+        .and_then(|path| std::fs::read(path).ok())
+    {
+        model::set_showcase_image(png);
+    }
     let capture = args
         .iter()
         .position(|arg| arg == "--capture")
@@ -50,6 +65,10 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // Kit just made GPUI the notification delegate; take clicks back.
+            if !preview {
+                twayblade_platform::notifications::initialize_activation();
+            }
             Theme::sync_system_appearance(None, cx);
             if preview {
                 if args.iter().any(|arg| arg == "--light") { Theme::change(ThemeMode::Light, None, cx); }
@@ -115,7 +134,9 @@ fn main() {
             })
             .detach();
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(1120.), px(760.)), cx)),
+                // Linux desktops match the window to its desktop entry and icon by this ID.
+                app_id: Some(APP_ID.into()),
+                window_bounds: Some(WindowBounds::centered(size(px(1240.), px(820.)), cx)),
                 window_min_size: Some(size(px(820.), px(540.))),
                 // macOS: unified toolbar. The sidebar runs under the traffic lights and
                 // our toolbar rows move the window. Linux/Windows keep standard
@@ -124,7 +145,7 @@ fn main() {
                     title: Some("Twayblade".into()),
                     appears_transparent: cfg!(target_os = "macos"),
                     traffic_light_position: cfg!(target_os = "macos")
-                        .then(|| point(px(16.), px(14.))),
+                        .then(|| point(px(16.), px(12.))),
                 }),
                 app_owns_titlebar_drag: cfg!(target_os = "macos"),
                 ..Default::default()
@@ -139,9 +160,16 @@ fn main() {
                     if let Some(name) = args.iter().position(|arg| arg == "--preview-scheme").and_then(|ix| args.get(ix + 1)) && let Some(scheme) = preferences::Scheme::ALL.into_iter().find(|scheme| scheme.name() == name) { view.preferences.appearance.scheme = scheme; theme::set_appearance(view.preferences.appearance.clone(), cx); }
                     if args.iter().any(|arg| arg == "--preview-style-irc") { view.preferences.chat.style = preferences::ChatStyle::Irc; }
                     if args.iter().any(|arg| arg == "--preview-style-minimal") { view.preferences.chat.style = preferences::ChatStyle::Minimal; }
+                    if args.iter().any(|arg| arg == "--preview-timestamps") { view.preferences.chat.timestamps = preferences::Timestamps::Always; }
                     if args.iter().any(|arg| arg == "--preview-signin") {
                         view.snapshot = backend::Snapshot::default();
                         view.groups.clear();
+                        view.status = "Offline sign-in preview".into();
+                    }
+                    if args.iter().any(|arg| arg == "--preview-servers") {
+                        view.snapshot = backend::Snapshot::default();
+                        view.groups.clear();
+                        view.choosing_server = true;
                         view.status = "Offline sign-in preview".into();
                     }
                     if args.iter().any(|arg| arg == "--preview-oauth-wait") {
@@ -158,20 +186,96 @@ fn main() {
                         view.options = Some(backend::LoginOptions { homeserver: "matrix.example.org".into(), password: false, browser: false, sso: true, providers: vec![twayblade_core::IdentityProvider { id: "sample".into(), name: "Example Identity".into(), icon_png: None }] });
                         view.status = "Sample data · Choose your identity provider.".into();
                     }
+                    if args.iter().any(|arg| arg == "--preview-update-download" || arg == "--preview-update-notice") {
+                        // Sample data: an available release with this Mac's installer downloaded and checked.
+                        view.snapshot.updater = twayblade_platform::updates::Snapshot { phase: twayblade_platform::updates::Phase::Available, available: Some(twayblade_platform::updates::Available { version: "0.2.0".into(), prerelease: true, changelog: "Sample release notes.".into(), release_url: "https://github.com/zerw0/twayblade/releases/tag/v0.2.0".into(), upgrade_command: None, download: Some(twayblade_platform::updates::Download { file: "Twayblade-0.2.0-arm64.dmg".into(), size: 1, url: String::new(), sums_url: String::new() }) }), ..Default::default() };
+                        view.snapshot.update_download = backend::UpdateDownload::Ready { version: "0.2.0".into(), path: "Twayblade-0.2.0-arm64.dmg".into() };
+                    }
+                    if args.iter().any(|arg| arg == "--preview-selection") {
+                        view.composer.update(cx, |state, cx| {
+                            state.set_value("Let's ship the release notes today", window, cx);
+                            state.set_selected_range(10..23, cx);
+                            state.focus(window, cx);
+                        });
+                    }
+                    if args.iter().any(|arg| arg.starts_with("--preview-add-account") || arg == "--preview-sign-out" || arg == "--preview-accounts-menu") {
+                        let me = view.snapshot.user_id.clone();
+                        view.snapshot.accounts = vec![
+                            backend::AccountEntry { id: "sample-1".into(), user_id: me, homeserver: "https://matrix.example.org/".into(), active: true, ..Default::default() },
+                            backend::AccountEntry { id: "sample-2".into(), user_id: "@sam.work:example.com".into(), homeserver: "https://example.com/".into(), active: false , instance: 2, unread: 4, mentions: 1 },
+                        ];
+                    }
+                    if args.iter().any(|arg| arg == "--preview-add-account") {
+                        view.adding_account = true;
+                        view.choosing_server = true;
+                    }
+                    if args.iter().any(|arg| arg == "--preview-add-account-options") {
+                        view.adding_account = true;
+                        view.options = Some(backend::LoginOptions { homeserver: "matrix.example.org".into(), password: true, browser: true, sso: false, providers: Vec::new() });
+                    }
+                    if args.iter().any(|arg| arg == "--preview-sign-out") { view.open_management(ui::spaces::ManageKind::SignOut, window, cx); }
+                    if args.iter().any(|arg| arg == "--preview-subspaces") {
+                        let root = &mut view.snapshot.spaces[0];
+                        root.child_ids.remove("research");
+                        root.child_ids.remove("critique");
+                        root.child_ids.insert("projects".into());
+                        root.room_ids.extend(["projects".into(), "planning".into()]);
+                        view.snapshot.spaces.extend([
+                            backend::Space { id: "projects".into(), name: "Projects".into(), level: 1,
+                                child_ids: ["research", "planning"].into_iter().map(str::to_owned).collect(),
+                                room_ids: ["research", "planning", "critique"].into_iter().map(str::to_owned).collect(), ..Default::default() },
+                            backend::Space { id: "planning".into(), name: "Planning".into(), level: 1,
+                                child_ids: ["critique".into()].into_iter().collect(), room_ids: ["critique".into()].into_iter().collect(), ..Default::default() },
+                        ]);
+                        view.expanded_subspaces.insert("projects".into());
+                    }
+                    // Sample latest messages for the sidebar's preview lines.
+                    {
+                        let now = chrono::Utc::now().timestamp_millis() as u64;
+                        let samples = [("Robin", "Standup moved to 10:30"), ("Alex", "Can you check the new mockups?"), ("Sam", ""), ("You", "Pushed the release notes draft"), ("Robin", "Thanks, looks good"), ("Alex", "On my way")];
+                        for (room, (sender, text)) in view.snapshot.rooms.iter().zip(samples.iter().cycle()) {
+                            let body = if text.is_empty() { twayblade_core::activity::PreviewBody::Image } else { twayblade_core::activity::PreviewBody::Text((*text).into()) };
+                            view.snapshot.activity_previews.insert(room.id.clone(), twayblade_core::activity::RoomPreview { room: room.id.clone(), sender: format!("@{}:example.org", sender.to_lowercase()), sender_name: (*sender).into(), own: *sender == "You", body, timestamp_ms: now });
+                        }
+                    }
+                    if args.iter().any(|arg| arg == "--preview-activity") {
+                        view.snapshot.invites = vec![twayblade_core::space_actions::Invite { id: "sample-room".into(), name: "Planning".into(), ..Default::default() }];
+                        for (room, mentions) in view.snapshot.rooms.iter_mut().zip([2u64, 0, 0, 1]) { room.mentions = mentions; room.unread = room.unread.max(mentions).max(1); }
+                        view.notifications_open = true;
+                        // Sample data only: a missed call and latest-message previews.
+                        let now = chrono::Utc::now().timestamp_millis() as u64;
+                        view.snapshot.missed_calls = vec![backend::MissedCall { room: "alex".into(), room_name: "Alex".into(), caller: "@alex:example.org".into(), caller_name: "Alex".into(), video: true, at: now - 12 * 60_000 }];
+                        let samples = [("Alex", "Can you check the new mockups before standup?"), ("Sam", "Pushed the release notes draft"), ("Alex", ""), ("Robin", "Thanks, looks good")];
+                        for (room, (sender, text)) in view.snapshot.rooms.iter().zip(samples) {
+                            let body = if text.is_empty() { twayblade_core::activity::PreviewBody::Image } else { twayblade_core::activity::PreviewBody::Text(text.into()) };
+                            view.snapshot.activity_previews.insert(room.id.clone(), twayblade_core::activity::RoomPreview { room: room.id.clone(), sender: format!("@{}:example.org", sender.to_lowercase()), sender_name: sender.into(), own: false, body, timestamp_ms: now });
+                        }
+                        // A reaction newer than the room's latest message (#154).
+                        if let Some(room) = view.snapshot.rooms.get(1) {
+                            view.snapshot.activity_previews.insert(room.id.clone(), twayblade_core::activity::RoomPreview { room: room.id.clone(), sender: "@you:preview.invalid".into(), sender_name: "You".into(), own: true, body: twayblade_core::activity::PreviewBody::Reaction { key: "👍".into(), target: Some("Pushed the release notes draft".into()) }, timestamp_ms: now });
+                        }
+                    }
                     if args.iter().any(|arg| arg == "--preview-signed-out") {
                         view.snapshot.session_state = twayblade_core::auth::SessionState::HardLoggedOut;
                     }
                     if args.iter().any(|arg| arg == "--preview-soft-logout") {
                         view.snapshot.session_state = twayblade_core::auth::SessionState::SoftLoggedOut;
                     }
-                    if args.iter().any(|arg| arg == "--preview-verify" || arg == "--preview-recovery") {
+                    if args.iter().any(|arg| arg == "--preview-verify" || arg == "--preview-verify-start" || arg == "--preview-recovery") {
                         view.security_open = true;
                         view.snapshot.security.ready = true;
                         view.snapshot.security.has_identity = true;
                         view.snapshot.security.backup_exists = true;
+                        view.snapshot.security.devices = vec![
+                            twayblade_core::security::DeviceRow { id: "SAMPLEMAC".into(), name: Some("Twayblade on this Mac".into()), verified: false, current: true },
+                            twayblade_core::security::DeviceRow { id: "SAMPLEPHONE".into(), name: Some("Sample phone".into()), verified: true, current: false },
+                        ];
                         if args.iter().any(|arg| arg == "--preview-verify") {
                             view.snapshot.security.verification = Some(twayblade_core::security::VerificationView { flow: "sample".into(), device: "Sample second device".into(), incoming: false, phase: twayblade_core::security::VerificationPhase::Emojis([("🐶", "Dog"), ("🌳", "Tree"), ("🚀", "Rocket"), ("🎸", "Guitar"), ("🍎", "Apple"), ("🔔", "Bell"), ("🦋", "Butterfly")].into_iter().map(|(symbol, name)| (symbol.into(), name.into())).collect()) });
-                        } else { view.security_restore = true; }
+                        } else if args.iter().any(|arg| arg == "--preview-recovery") { view.security_restore = true; }
+                    }
+                    if args.iter().any(|arg| arg == "--preview-offline") {
+                        view.preview_offline();
                     }
                     if args.iter().any(|arg| arg == "--preview-search") {
                         view.search_open = true;
@@ -191,6 +295,29 @@ fn main() {
                         view.status = "Sample data · Emoji picker".into();
                         view.open_emoji(None, window, cx);
                     }
+                    if args.iter().any(|arg| arg == "--preview-voice") {
+                        view.status = "Sample data · Voice message".into();
+                        if let Some(message) = view.snapshot.messages.iter_mut().rev().nth(1) {
+                            message.kind = backend::MessageKind::Voice;
+                            message.rich = None;
+                            message.attachment = None;
+                            message.voice = Some(twayblade_core::conversation::Voice {
+                                duration_ms: 23_000,
+                                waveform: (0..100).map(|n| (n as f32 * 0.37).sin().abs() * 0.8 + 0.1).collect(),
+                            });
+                        }
+                    }
+                    if args.iter().any(|arg| arg == "--preview-stickers") {
+                        view.open_sticker_picker(window, cx);
+                    }
+                    if args.iter().any(|arg| arg == "--preview-create-poll") {
+                        view.open_create_poll(window, cx);
+                    }
+                    if args.iter().any(|arg| arg == "--preview-poll") {
+                        view.status = "Sample data · Polls".into();
+                        let own = view.snapshot.user_id.clone();
+                        ui::polls::sample_polls(&mut view.snapshot.messages, &own);
+                    }
                     if args.iter().any(|arg| arg == "--preview-attachments") {
                         view.status = "Sample data · Attachment preview".into();
                         view.attachment_sample = true;
@@ -198,12 +325,25 @@ fn main() {
                         if let Some(message) = view.snapshot.messages.last_mut() {
                             message.kind = backend::MessageKind::File;
                             message.body.clear();
-                            message.attachment = Some(twayblade_core::conversation::Attachment { filename: "Travel notes.pdf".into(), size: Some(234567), preview_png: None });
+                            message.attachment = Some(twayblade_core::conversation::Attachment { filename: "Travel notes.pdf".into(), size: Some(234567), preview_png: None, download_needed: false });
                             message.delivery = backend::DeliveryState::Queued;
                             message.upload_percent = Some(42);
                         }
                     }
                     if args.iter().any(|arg| arg == "--preview-viewer") { view.preview_viewer(window,cx); }
+                    if args.iter().any(|arg| arg == "--preview-leave") { view.open_management(ui::spaces::ManageKind::LeaveRoom("general".into()),window,cx); }
+                    if args.iter().any(|arg| arg == "--preview-spotlight") { view.spotlight_open = true; }
+                    if args.iter().any(|arg| arg == "--preview-mention") {
+                        let text = "Thanks @";
+                        view.composer.update(cx, |state, cx| state.set_value(text, window, cx));
+                        view.update_mention_completion(false, text.into(), text.len());
+                    }
+                    if args.iter().any(|arg| arg == "--preview-explore") { view.open_explore(window,cx); }
+                    if args.iter().any(|arg| arg == "--preview-create-space") { view.open_management(ui::spaces::ManageKind::CreateSpace,window,cx); }
+                    if args.iter().any(|arg| arg == "--preview-dm") { view.open_management(ui::spaces::ManageKind::Dm,window,cx); }
+                    if args.iter().any(|arg| arg == "--preview-invite-contact") { view.open_management(ui::spaces::ManageKind::InviteContact,window,cx); }
+                    if args.iter().any(|arg| arg == "--preview-archive") { for room in view.snapshot.rooms.iter_mut().filter(|room| room.id == "announcements") { room.archived = true; } view.show_archive(window, cx); }
+                    if args.iter().any(|arg| arg == "--preview-message-focus") { view.focus_next_area(true, window, cx); view.focus_next_area(true, window, cx); if let Some(id) = view.message_cursor(false).map(str::to_owned) { view.step_message(false, &id, ui::focus::Step::Previous, window, cx); } }
                     if args.iter().any(|arg| arg == "--preview-directory") { view.open_management(ui::spaces::ManageKind::Directory("design".into()),window,cx); }
                     if args.iter().any(|arg| arg == "--preview-invites") { view.status = "Sample data · Invitations preview".into(); view.snapshot.invites = vec![twayblade_core::space_actions::Invite { id: "sample-room".into(), name: "Planning".into(), ..Default::default() },twayblade_core::space_actions::Invite { id: "sample-dm".into(), name: "Sam".into(), direct: true, ..Default::default() },twayblade_core::space_actions::Invite { id: "sample-space".into(), name: "Product team".into(), space: true, ..Default::default() }]; }
                     if args.iter().any(|arg| arg == "--preview-notification") { view.notification_sample = true;
@@ -212,7 +352,12 @@ fn main() {
                     if args.iter().any(|arg| arg == "--preview-thread") { view.open_thread("sample-0".into(), window, cx); }
                     if args.iter().any(|arg| arg == "--preview-details") {
                         view.details_open = true;
-                        if let Some(room) = view.snapshot.rooms.iter_mut().find(|room| room.id == view.snapshot.selected_room) { room.encrypted = false; }
+                        if !model::showcase() && let Some(room) = view.snapshot.rooms.iter_mut().find(|room| room.id == view.snapshot.selected_room) { room.encrypted = false; }
+                    }
+                    if model::showcase() {
+                        // Screenshots carry no preview notes; the README says the data is sample data.
+                        view.status.clear();
+                        view.own_name = Some(format!("{} Lee", model::OWN_NAME));
                     }
                     if profile {
                         view.open_profile(
@@ -243,9 +388,20 @@ fn main() {
             #[cfg(feature = "capture")]
             if let Some(path) = capture {
                 let weak = view.downgrade();
+                let open_account_menu = args.iter().any(|arg| arg == "--preview-accounts-menu");
                 cx.spawn(async move |cx| {
+                    if open_account_menu {
+                        // Open the avatar menu the way a click would.
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(2))
+                            .await;
+                        let _ = main_window.update(cx, |_, window, cx| {
+                            use gpui_kit::test::TestWindowExt;
+                            window.click("my-profile", cx);
+                        });
+                    }
                     cx.background_executor()
-                        .timer(std::time::Duration::from_secs(3))
+                        .timer(std::time::Duration::from_secs(if open_account_menu { 1 } else { 3 }))
                         .await;
                     let settings = cx.update(|cx| weak.upgrade().and_then(|main| main.read(cx).settings.as_ref().map(|entry| entry.0)));
                     let result = settings.unwrap_or(main_window).update(cx, |_, window, cx| { window.refresh(); window.draw(cx).clear(cx); window.render_to_image() });

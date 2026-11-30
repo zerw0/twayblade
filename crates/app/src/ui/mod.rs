@@ -4,27 +4,46 @@
 //! omitted rather than faked.
 
 // Areas of the main window.
+mod activity;
 mod chrome;
+#[cfg(all(test, feature = "capture"))]
+pub(crate) use chrome::account_label;
+pub(crate) mod avatar_viewer;
 pub(crate) mod conversation;
+pub(crate) mod explore;
+pub(crate) mod mentions;
 mod panels;
+pub(crate) mod selection_bar;
 mod sign_in;
+pub(crate) mod spotlight;
 mod timeline;
 
 // Secondary windows, overlays and shared pieces.
 pub(crate) mod attachments;
 pub(crate) mod avatars;
 pub(crate) mod blocks;
+pub(crate) mod call_layout;
 pub(crate) mod calls;
 pub(crate) mod editing;
 pub(crate) mod emoji;
+pub(crate) mod focus;
 pub(crate) mod keyboard;
+pub(crate) mod link_previews;
+pub(crate) mod message_scroller;
 pub(crate) mod motion;
 pub(crate) mod ordering;
+pub(crate) mod polls;
+pub(crate) mod read_receipts;
+pub(crate) mod replying;
 pub(crate) mod security;
 pub(crate) mod settings;
+pub(crate) mod space_home;
 pub(crate) mod spaces;
+pub(crate) mod stickers;
+pub(crate) mod swipe_reply;
 pub(crate) mod threads;
 pub(crate) mod viewer;
+pub(crate) mod voice;
 
 use crate::theme::scaled_px as px;
 
@@ -38,13 +57,13 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, Textarea},
     message::MessageAlignment,
-    message_scroller::MessageScroller,
     text::TextView,
     *,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use self::message_scroller::MessageScroller;
 use crate::{
     app::{
         CloseProfile, FindConversation, JoinSpace, MatrixApp, NewDirectMessage, NewRoom,
@@ -63,8 +82,8 @@ const SIDEBAR_WIDTH: f32 = 240.;
 const DETAILS_WIDTH: f32 = 280.;
 const BUBBLE_MAX_WIDTH: f32 = 520.;
 const MEMBER_ROW_HEIGHT: f32 = 30.;
-/// Unified toolbar height, matching a macOS window with a toolbar.
-const TOOLBAR_HEIGHT: f32 = 52.;
+/// Conversation and secondary toolbar row height.
+pub(crate) const TOOLBAR_HEIGHT: f32 = 52.;
 /// Clearance for the traffic lights at the left of the macOS toolbar.
 const TRAFFIC_LIGHTS_WIDTH: f32 = 78.;
 /// A new time marker appears after this much silence within a day.
@@ -231,9 +250,10 @@ impl Render for MatrixApp {
         if let Some(viewer) = &mut self.viewer {
             viewer.clamp_pan(window);
         }
-        self.sync_call_views(cx);
+        self.sync_call_views(window, cx);
         self.sync_ringtone();
         self.sync_room_loading(cx);
+        self.sync_message_cursors(window, cx);
         if self.security_open {
             self.security_open = false;
             self.open_settings(crate::ui::settings::Section::Security, cx);
@@ -242,6 +262,8 @@ impl Render for MatrixApp {
             self.session_recovery_view(cx)
         } else if self.snapshot.user_id.is_empty() {
             self.sign_in_view(cx)
+        } else if self.call_fills_window() {
+            self.call_full_screen_view(cx)
         } else {
             let reduce = self.snapshot.reduce_motion;
             let panel = if self.management.is_some() {
@@ -262,6 +284,15 @@ impl Render for MatrixApp {
                 motion::slide_in(
                     // The window-relative width cap lives here, on the panel's direct row child.
                     h_flex()
+                        .id(SharedString::from(format!("{key}-region")))
+                        .role(Role::Complementary)
+                        .aria_label(match key {
+                            "panel-search" => "Message search",
+                            "panel-thread" => "Thread",
+                            "panel-profile" => "Profile",
+                            _ => "Room info",
+                        })
+                        .test_support()
                         .h_full()
                         .flex_none()
                         .max_w(relative(0.32))
@@ -283,6 +314,10 @@ impl Render for MatrixApp {
                 .management
                 .as_ref()
                 .is_some_and(|page| page.kind.is_dialog());
+            let sheet_focus = self
+                .management
+                .as_ref()
+                .map_or_else(|| self.focus.clone(), |page| page.focus.clone());
             v_flex()
                 .size_full()
                 .child(self.window_titlebar(cx))
@@ -324,22 +359,44 @@ impl Render for MatrixApp {
                                     .items_start()
                                     .justify_center()
                                     .pt(px(72.))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.management = None;
-                                        cx.notify();
+                                    .capture_any_mouse_down(cx.listener(
+                                        |this, event: &MouseDownEvent, window, cx| {
+                                            if let MouseButton::Navigate(direction) = event.button {
+                                                if direction == NavigationDirection::Back {
+                                                    this.close_management_page(window, cx);
+                                                }
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_management_page(window, cx);
                                     }))
                                     .child(motion::rise(
-                                        div()
-                                            .id("management-dialog")
-                                            .w(px(440.))
-                                            .rounded(px(12.))
-                                            .overflow_hidden()
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .shadow_lg()
-                                            // Clicks inside the sheet must not close it.
-                                            .on_click(|_, _, cx| cx.stop_propagation())
-                                            .child(self.management_view(cx)),
+                                        div().child(
+                                            div()
+                                                .id("management-sheet")
+                                                .role(Role::Dialog)
+                                                .aria_label(
+                                                    self.management
+                                                        .as_ref()
+                                                        .map_or("Dialog", |page| {
+                                                            Self::management_title(&page.kind)
+                                                        }),
+                                                )
+                                                .w(px(440.))
+                                                .rounded(px(12.))
+                                                .overflow_hidden()
+                                                .border_1()
+                                                .border_color(cx.theme().border)
+                                                .shadow_lg()
+                                                // Clicks inside the sheet must not close it.
+                                                .on_click(|_, _, cx| cx.stop_propagation())
+                                                .child(self.management_view(cx))
+                                                // Tab cycles inside the sheet; the trap also tracks its focus.
+                                                .focus_trap("management-dialog", &sheet_focus)
+                                                .test_support(),
+                                        ),
                                         "management-dialog-motion",
                                         reduce,
                                     )),
@@ -369,7 +426,13 @@ impl Render for MatrixApp {
                 )
                 .into_any_element()
         };
-        let overlay = self.viewer.as_ref().map(|_| self.viewer_view(window, cx));
+        // The sidebar applied the Archive scroll while building `content`.
+        self.reveal_archive = false;
+        let overlay = if self.avatar_viewer.is_some() {
+            Some(self.avatar_viewer_view(window, cx))
+        } else {
+            self.viewer.as_ref().map(|_| self.viewer_view(window, cx))
+        };
         let workspace = !self.security_open
             && !self.snapshot.user_id.is_empty()
             && self.snapshot.session_state == twayblade_core::auth::SessionState::Active;
@@ -380,6 +443,12 @@ impl Render for MatrixApp {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .key_context("Twayblade")
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if let MouseButton::Navigate(direction) = event.button {
+                    this.navigate_history(direction == NavigationDirection::Back, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             // Holding the personal-reorder key switches the sidebar's drag mode.
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 let held = ordering::local_key(&event.modifiers);
@@ -389,8 +458,11 @@ impl Render for MatrixApp {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.viewer.is_none() {
-                    this.emoji_key(event, window, cx);
+                if this.viewer.is_none()
+                    && !this.spotlight_key(event, window, cx)
+                    && !this.mention_key(&event.keystroke.key, window, cx)
+                {
+                    this.emoji_key(&event.keystroke.key, window, cx);
                 }
             }))
             .on_action(
@@ -414,6 +486,16 @@ impl Render for MatrixApp {
                     this.open_settings(crate::ui::settings::Section::Keyboard, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &crate::shortcuts::FocusNextArea, window, cx| {
+                    this.focus_next_area(true, window, cx)
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &crate::shortcuts::FocusPreviousArea, window, cx| {
+                    this.focus_next_area(false, window, cx)
+                },
+            ))
             .on_action(cx.listener(|this, _: &FindConversation, window, cx| {
                 this.search.update(cx, |state, cx| state.focus(window, cx))
             }))
@@ -432,7 +514,16 @@ impl Render for MatrixApp {
                 }),
             )
             .on_action(cx.listener(|this, _: &CloseProfile, window, cx| {
-                if this.viewer.is_some() {
+                if this.notifications_open {
+                    this.close_notifications(window, cx);
+                } else if this.adding_account {
+                    this.cancel_add_account(window, cx);
+                } else if this.call_fills_window() {
+                    this.toggle_call_full_screen(window, cx);
+                } else if this.call_focus.is_some() && this.live_call().is_some() {
+                    this.call_focus = None;
+                    cx.notify();
+                } else if this.viewer.is_some() {
                     this.close_viewer(window, cx);
                 } else if this.block_editor.is_some() {
                     this.close_block_editor(window, cx);
@@ -445,13 +536,19 @@ impl Render for MatrixApp {
                     .as_ref()
                     .is_some_and(|page| page.kind.is_dialog())
                 {
-                    this.management = None;
-                    cx.notify();
+                    this.close_management_page(window, cx);
                 } else {
-                    this.dismiss_panel(cx);
+                    this.dismiss_panel(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleDetails, _, cx| this.toggle_details(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleDetails, window, cx| this.toggle_details(window, cx)),
+            )
+            .on_action(cx.listener(
+                |this, _: &crate::shortcuts::ToggleCallFullScreen, window, cx| {
+                    this.toggle_call_full_screen(window, cx)
+                },
+            ))
             .on_action(
                 cx.listener(|this, _: &crate::shortcuts::ToggleMute, _, cx| {
                     this.call_shortcut(calls::CallShortcut::Mute, None, cx)
@@ -498,7 +595,7 @@ impl Render for MatrixApp {
             // Full-screen flows (sign-in, settings, recovery) still need a title-bar
             // row on macOS: it clears the traffic lights and moves the window.
             .when(!workspace && cfg!(target_os = "macos"), |view| {
-                view.child(self.toolbar("window-toolbar", cx))
+                view.child(self.toolbar("window-toolbar", cx).h(px(32.)))
             })
             .child(
                 div()
@@ -506,7 +603,11 @@ impl Render for MatrixApp {
                     .flex_1()
                     .min_h_0()
                     .child(content)
+                    .when(self.adding_account && workspace, |view| {
+                        view.child(self.add_account_sheet(cx))
+                    })
                     .children(overlay)
+                    .children(self.spotlight_view(window, cx))
                     .when(self.notification_sample, |view| {
                         view.child(self.notification_sample_view(cx))
                     }),

@@ -6,8 +6,10 @@ mod accent;
 pub mod diagnostics;
 pub mod media_devices;
 mod motion;
+pub mod network;
 pub mod notifications;
 pub mod ringtone;
+pub mod updates;
 pub use motion::{reduce_motion, reduce_motion_changes};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -36,6 +38,9 @@ pub struct SecretStoreError;
 #[derive(Clone)]
 pub struct SessionStore {
     service: String,
+    /// The credential's account name inside the service: the original
+    /// single-session slot, or one slot per saved account.
+    account: String,
     /// Only the application's own slot migrates from the pre-rename service.
     legacy: Option<String>,
 }
@@ -44,6 +49,7 @@ impl Default for SessionStore {
     fn default() -> Self {
         Self {
             service: SERVICE.into(),
+            account: ACCOUNT.into(),
             legacy: Some(LEGACY_SERVICE.into()),
         }
     }
@@ -53,12 +59,23 @@ impl SessionStore {
     pub fn new(service: &str) -> Self {
         Self {
             service: service.into(),
+            account: ACCOUNT.into(),
+            legacy: None,
+        }
+    }
+
+    /// The slot of one saved account, in the same service. `id` is a
+    /// non-secret identifier (the account's store ID).
+    pub fn slot(&self, id: &str) -> Self {
+        Self {
+            service: self.service.clone(),
+            account: format!("session-{id}"),
             legacy: None,
         }
     }
 
     fn entry(&self) -> Result<keyring::Entry, SecretStoreError> {
-        keyring::Entry::new(&self.service, ACCOUNT).map_err(|_| SecretStoreError)
+        keyring::Entry::new(&self.service, &self.account).map_err(|_| SecretStoreError)
     }
 
     /// Synchronous SDK session callbacks must finish persisting rotated tokens

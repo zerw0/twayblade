@@ -19,6 +19,8 @@ pub(crate) enum Control {
     Output(String),
     Camera(String),
     Screen(bool),
+    ScreenSources(twayblade_core::calls::SourceKind),
+    ShareScreen(CallTicket, twayblade_core::calls::ScreenSelection),
     Leave,
 }
 impl State {
@@ -38,6 +40,45 @@ impl State {
     }
 }
 impl Backend {
+    /// Source listing is read-only. Capture the returned ticket with the menu;
+    /// use it for the eventual Share action, not a newly fetched call identity.
+    pub(crate) fn request_screen_sources(
+        &self,
+        expected: u128,
+        kind: twayblade_core::calls::SourceKind,
+    ) -> Result<CallTicket, CallError> {
+        let state = self.state.lock().map_err(|_| CallError::StaleRequest)?;
+        if state.account.as_ref().map(Account::instance_id) != Some(expected) {
+            return Err(CallError::StaleRequest);
+        }
+        let ticket = CallTicket {
+            account: expected,
+            request: state.call_request,
+        };
+        state
+            .call_control
+            .as_ref()
+            .ok_or(CallError::ControlUnavailable)?
+            .try_send(Control::ScreenSources(kind))
+            .map_err(|_| CallError::ControlUnavailable)?;
+        Ok(ticket)
+    }
+    pub(crate) fn share_screen_source(
+        &self,
+        ticket: CallTicket,
+        selection: twayblade_core::calls::ScreenSelection,
+    ) -> Result<(), CallError> {
+        let state = self.state.lock().map_err(|_| CallError::StaleRequest)?;
+        if !state.accepts_call(ticket) {
+            return Err(CallError::StaleRequest);
+        }
+        state
+            .call_control
+            .as_ref()
+            .ok_or(CallError::ControlUnavailable)?
+            .try_send(Control::ShareScreen(ticket, selection))
+            .map_err(|_| CallError::ControlUnavailable)
+    }
     pub(crate) fn call_video_handle(
         &self,
         expected: u128,
@@ -98,16 +139,23 @@ impl Backend {
         expected: u128,
         action: twayblade_core::calls::IncomingAction,
     ) -> Result<(), CallError> {
-        let state = self.state.lock().map_err(|_| CallError::StaleRequest)?;
+        let mut state = self.state.lock().map_err(|_| CallError::StaleRequest)?;
         if state.account.as_ref().map(Account::instance_id) != Some(expected) {
             return Err(CallError::StaleRequest);
         }
+        // Declined or dismissed here: when this ring ends it was not missed.
+        let room = match &action {
+            twayblade_core::calls::IncomingAction::Dismiss(room)
+            | twayblade_core::calls::IncomingAction::Decline(room) => room.clone(),
+        };
         state
             .incoming_control
             .as_ref()
             .ok_or(CallError::ControlUnavailable)?
             .try_send(action)
-            .map_err(|_| CallError::ControlUnavailable)
+            .map_err(|_| CallError::ControlUnavailable)?;
+        state.handled_rings.insert(room);
+        Ok(())
     }
     pub(crate) fn call_control(&self, expected: u128, control: Control) -> Result<(), CallError> {
         let state = self.state.lock().map_err(|_| CallError::StaleRequest)?;
@@ -163,6 +211,7 @@ impl Backend {
             if let Some(call) = &mut v.call {
                 call.participants.clear();
                 call.phase = CallPhase::Ended(EndReason::Left);
+                call.screen_sources.clear();
             }
         });
         Ok(())
@@ -185,6 +234,11 @@ fn launch_call(
         .clone()
         .filter(|a| a.instance_id() == expected_account)
         .ok_or(CallError::StaleRequest)?;
+    let voice_channel = account.is_voice_channel(&room);
+    if voice_channel && video {
+        return Err(CallError::InvalidRoom);
+    }
+    let join = join || voice_channel;
     if let Some(id) = invitation
         && !updates.borrow().incoming_calls.iter().any(|c| {
             c.event_id == id
@@ -210,6 +264,8 @@ fn launch_call(
     publish(updates, |v| {
         v.call = Some(CallState {
             ticket: Some(ticket),
+            screen_backend: None,
+            screen_sources: Vec::new(),
             events: Vec::new(),
             local: Default::default(),
             devices: Default::default(),
@@ -253,6 +309,7 @@ fn launch_call(
                 });
                 call.error = result.err();
                 call.participants.clear();
+                call.screen_sources.clear();
             }
         });
     }));
@@ -291,16 +348,37 @@ pub(super) fn observe(backend: &Backend, state: &mut State, account: Account) {
             if room_left {
                 state.cancel_call();
             }
+            let handled = std::mem::take(&mut state.handled_rings);
             publish(&updates, |v| {
                 if let Some(call) = &mut v.call
                     && room_left
                 {
                     call.participants.clear();
                     call.phase = CallPhase::Ended(EndReason::RoomLeft);
+                    call.screen_sources.clear();
                 }
+                let in_call = v.call.as_ref().map(|call| call.room_id.as_str());
+                let missed = missed_calls(
+                    &v.incoming_calls,
+                    &activity.incoming_calls,
+                    in_call,
+                    &handled,
+                );
+                remember_missed(&mut v.missed_calls, missed);
                 v.room_calls = activity.room_calls;
                 v.incoming_calls = activity.incoming_calls;
             });
+            // Keep the marks of rings that are still ringing.
+            state.handled_rings = handled
+                .into_iter()
+                .filter(|room| {
+                    updates
+                        .borrow()
+                        .incoming_calls
+                        .iter()
+                        .any(|call| &call.room_id == room)
+                })
+                .collect();
         }
     }));
 }
@@ -374,6 +452,11 @@ async fn run(
                     Some(Control::Output(id))=>NativeControl::Output(id),
                     Some(Control::Camera(id))=>NativeControl::Camera(id),
                     Some(Control::Screen(v))=>NativeControl::Screen(v),
+                    Some(Control::ScreenSources(kind))=>NativeControl::ScreenSources(kind),
+                    Some(Control::ShareScreen(expected,selection))=>{
+                        if expected != ticket {continue;}
+                        NativeControl::ShareScreen(selection)
+                    },
                     _=>{call.leave().await?;return Ok(EndReason::Left);}
                 };
                 call.control(control)?;
@@ -445,7 +528,9 @@ async fn incoming_notifications(
         }
         seen.retain(|id| active.contains(id));
         for call in &snapshot.incoming_calls {
-            if !call.ringing || !seen.insert(call.event_id.clone()) {
+            // A ring (direct calls) gets Accept/Decline; a group call's
+            // "notification" announces that it started.
+            if !seen.insert(call.event_id.clone()) {
                 continue;
             }
             let live = config.borrow().clone();
@@ -459,7 +544,7 @@ async fn incoming_notifications(
             let video = call.kind == twayblade_core::calls::ringing::CallIntent::Video;
             let (title, body) = if !live.device.preview {
                 ("Twayblade".to_owned(), "Incoming call".to_owned())
-            } else if call.room_name == call.caller_name {
+            } else if call.ringing && call.room_name == call.caller_name {
                 let kind = if video { "video call" } else { "call" };
                 (call.caller_name.clone(), format!("Incoming {kind}"))
             } else {
@@ -469,10 +554,27 @@ async fn incoming_notifications(
                     format!("{} started {kind}", call.caller_name),
                 )
             };
+            // The room's picture (the other person's in a direct chat).
+            let avatar = live
+                .device
+                .preview
+                .then(|| {
+                    snapshot
+                        .rooms
+                        .iter()
+                        .find(|room| room.id == call.room_id)
+                        .and_then(|room| room.avatar.clone())
+                })
+                .flatten();
+            let image = match avatar {
+                Some(mxc) => account.notification_avatar(mxc).await.ok(),
+                None => None,
+            };
             let notification = os::Notification {
                 title,
                 body,
                 sound: live.device.sound,
+                image,
                 action_label: "Open",
                 target: os::Activation {
                     account: account.instance_id(),
@@ -485,7 +587,12 @@ async fn incoming_notifications(
                     None,
                 )),
             };
-            if let Ok(notification) = os::notify_call(notification).await {
+            let sent = if call.ringing {
+                os::notify_call(notification).await
+            } else {
+                os::notify(notification).await
+            };
+            if let Ok(notification) = sent {
                 let event = call.event_id.clone();
                 let expires = call.expires;
                 let abort = responses.spawn(async move {
@@ -538,7 +645,7 @@ mod tests {
     use super::*;
     #[test]
     fn stale_playback_commands_and_snapshots_are_rejected_after_leave() {
-        let backend = Backend::new().unwrap();
+        let backend = Backend::with_lock(None).unwrap();
         let ticket = CallTicket {
             account: 5,
             request: 0,
@@ -560,6 +667,31 @@ mod tests {
             update(&backend.state, &backend.updates, ticket, |_| panic!(
                 "stale projection"
             )),
+            Err(CallError::StaleRequest)
+        );
+    }
+    #[test]
+    fn screen_choices_cannot_capture_after_account_or_call_teardown() {
+        let backend = Backend::with_lock(None).unwrap();
+        let ticket = CallTicket {
+            account: 5,
+            request: 0,
+        };
+        let choice = twayblade_core::calls::ScreenSelection {
+            kind: twayblade_core::calls::SourceKind::Screen,
+            id: 42,
+        };
+        assert_eq!(
+            backend.request_screen_sources(5, choice.kind),
+            Err(CallError::StaleRequest)
+        );
+        assert_eq!(
+            backend.share_screen_source(ticket, choice),
+            Err(CallError::StaleRequest)
+        );
+        backend.state.lock().unwrap().cancel_call();
+        assert_eq!(
+            backend.share_screen_source(ticket, choice),
             Err(CallError::StaleRequest)
         );
     }
@@ -586,5 +718,125 @@ mod tests {
             .await
             .unwrap();
         });
+    }
+}
+
+/// A ring that ended without being answered, declined or dismissed here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MissedCall {
+    pub room: String,
+    pub room_name: String,
+    pub caller: String,
+    pub caller_name: String,
+    pub video: bool,
+    /// Unix milliseconds the ring started.
+    pub at: u64,
+}
+
+/// Missed calls kept for the popover, newest first.
+const MISSED_LIMIT: usize = 20;
+
+/// Rings in `previous` that are gone from `current`: missed unless their
+/// room is in the call now or the ring was declined or dismissed here.
+pub(super) fn missed_calls(
+    previous: &[twayblade_core::calls::IncomingCall],
+    current: &[twayblade_core::calls::IncomingCall],
+    in_call: Option<&str>,
+    handled: &std::collections::HashSet<String>,
+) -> Vec<MissedCall> {
+    use twayblade_core::calls::ringing::{CallIntent, NotifyType};
+    previous
+        .iter()
+        .filter(|call| call.notify_type == NotifyType::Ring)
+        .filter(|call| !current.iter().any(|now| now.event_id == call.event_id))
+        .filter(|call| in_call != Some(call.room_id.as_str()) && !handled.contains(&call.room_id))
+        .map(|call| MissedCall {
+            room: call.room_id.clone(),
+            room_name: call.room_name.clone(),
+            caller: call.caller_user.clone(),
+            caller_name: call.caller_name.clone(),
+            video: call.kind == CallIntent::Video,
+            at: call.since,
+        })
+        .collect()
+}
+
+pub(super) fn remember_missed(list: &mut Vec<MissedCall>, missed: Vec<MissedCall>) {
+    for call in missed {
+        list.retain(|known| !(known.room == call.room && known.at == call.at));
+        list.insert(0, call);
+    }
+    list.sort_by_key(|call| std::cmp::Reverse(call.at));
+    list.truncate(MISSED_LIMIT);
+}
+
+#[cfg(test)]
+mod missed_tests {
+    use super::{MissedCall, missed_calls, remember_missed};
+    use std::collections::HashSet;
+    use twayblade_core::calls::IncomingCall;
+    use twayblade_core::calls::ringing::{CallIntent, NotifyType};
+
+    fn ring(room: &str, event: &str, since: u64) -> IncomingCall {
+        IncomingCall {
+            room_id: room.into(),
+            room_name: format!("Room {room}"),
+            caller_user: "@alex:example.org".into(),
+            caller_device: None,
+            caller_name: "Alex".into(),
+            kind: CallIntent::Video,
+            notify_type: NotifyType::Ring,
+            event_id: event.into(),
+            since,
+            expires: since + 30_000,
+            verified: true,
+            ringing: true,
+        }
+    }
+
+    #[test]
+    fn only_unanswered_rings_are_missed() {
+        let previous = [
+            ring("!a", "$1", 10),
+            ring("!b", "$2", 20),
+            ring("!c", "$3", 30),
+            ring("!d", "$4", 40),
+            IncomingCall {
+                notify_type: NotifyType::Notification,
+                ..ring("!e", "$5", 50)
+            },
+        ];
+        // !a still rings, !b was answered, !c declined; !d timed out; !e only
+        // announced a group call.
+        let current = [ring("!a", "$1", 10)];
+        let handled: HashSet<String> = ["!c".to_owned()].into();
+        let missed = missed_calls(&previous, &current, Some("!b"), &handled);
+        assert_eq!(missed.len(), 1);
+        assert_eq!(
+            (missed[0].room.as_str(), missed[0].video, missed[0].at),
+            ("!d", true, 40)
+        );
+    }
+
+    #[test]
+    fn missed_list_is_newest_first_bounded_and_deduplicated() {
+        let call = |room: &str, at| MissedCall {
+            room: room.into(),
+            room_name: String::new(),
+            caller: String::new(),
+            caller_name: String::new(),
+            video: false,
+            at,
+        };
+        let mut list = Vec::new();
+        remember_missed(&mut list, vec![call("!a", 1), call("!b", 3)]);
+        remember_missed(&mut list, vec![call("!a", 1), call("!c", 2)]);
+        assert_eq!(
+            list.iter().map(|c| c.room.as_str()).collect::<Vec<_>>(),
+            ["!b", "!c", "!a"]
+        );
+        remember_missed(&mut list, (0..30).map(|at| call("!x", 100 + at)).collect());
+        assert_eq!(list.len(), super::MISSED_LIMIT);
+        assert_eq!(list[0].at, 129);
     }
 }

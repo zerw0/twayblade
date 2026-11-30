@@ -10,6 +10,8 @@ gpui_kit::actions!(
         FormatCode,
         FormatQuote,
         FormatLink,
+        FormatBulletList,
+        FormatNumberedList,
         HistoryPrevious,
         HistoryNext,
         ShowKeyboardShortcuts,
@@ -17,8 +19,11 @@ gpui_kit::actions!(
         ToggleCamera,
         ToggleScreenShare,
         LeaveCall,
+        ToggleCallFullScreen,
         AnswerCall,
-        DeclineCall
+        DeclineCall,
+        FocusNextArea,
+        FocusPreviousArea
     ]
 );
 
@@ -99,6 +104,7 @@ impl KeyChord {
 pub enum ShortcutAction {
     OpenSettings,
     Quit,
+    CloseWindow,
     FindConversation,
     CloseProfile,
     ToggleSidebar,
@@ -125,6 +131,8 @@ pub enum ShortcutAction {
     FormatCode,
     FormatQuote,
     FormatLink,
+    FormatBulletList,
+    FormatNumberedList,
     HistoryPrevious,
     HistoryNext,
     ShowKeyboardShortcuts,
@@ -132,14 +140,18 @@ pub enum ShortcutAction {
     ToggleCamera,
     ToggleScreenShare,
     LeaveCall,
+    ToggleCallFullScreen,
     AnswerCall,
     DeclineCall,
+    FocusNextArea,
+    FocusPreviousArea,
 }
 impl ShortcutAction {
     fn binding(self, keys: &'static str, context: Option<&str>) -> KeyBinding {
         match self {
             Self::OpenSettings => KeyBinding::new(keys, OpenSettings, context),
             Self::Quit => KeyBinding::new(keys, Quit, context),
+            Self::CloseWindow => KeyBinding::new(keys, CloseWindow, context),
             Self::FindConversation => KeyBinding::new(keys, FindConversation, context),
             Self::CloseProfile => KeyBinding::new(keys, CloseProfile, context),
             Self::ToggleSidebar => KeyBinding::new(keys, ToggleSidebar, context),
@@ -166,6 +178,8 @@ impl ShortcutAction {
             Self::FormatCode => KeyBinding::new(keys, FormatCode, context),
             Self::FormatQuote => KeyBinding::new(keys, FormatQuote, context),
             Self::FormatLink => KeyBinding::new(keys, FormatLink, context),
+            Self::FormatBulletList => KeyBinding::new(keys, FormatBulletList, context),
+            Self::FormatNumberedList => KeyBinding::new(keys, FormatNumberedList, context),
             Self::HistoryPrevious => KeyBinding::new(keys, HistoryPrevious, context),
             Self::HistoryNext => KeyBinding::new(keys, HistoryNext, context),
             Self::ShowKeyboardShortcuts => KeyBinding::new(keys, ShowKeyboardShortcuts, context),
@@ -173,8 +187,11 @@ impl ShortcutAction {
             Self::ToggleCamera => KeyBinding::new(keys, ToggleCamera, context),
             Self::ToggleScreenShare => KeyBinding::new(keys, ToggleScreenShare, context),
             Self::LeaveCall => KeyBinding::new(keys, LeaveCall, context),
+            Self::ToggleCallFullScreen => KeyBinding::new(keys, ToggleCallFullScreen, context),
             Self::AnswerCall => KeyBinding::new(keys, AnswerCall, context),
             Self::DeclineCall => KeyBinding::new(keys, DeclineCall, context),
+            Self::FocusNextArea => KeyBinding::new(keys, FocusNextArea, context),
+            Self::FocusPreviousArea => KeyBinding::new(keys, FocusPreviousArea, context),
         }
     }
 }
@@ -234,6 +251,16 @@ pub const SHORTCUTS: &[Shortcut] = &[
             other: "ctrl-shift-h",
         },
         action: Some(ShortcutAction::LeaveCall),
+        context: Some("Twayblade"),
+    },
+    Shortcut {
+        area: Area::Calls,
+        label: "Full screen call",
+        keys: KeyChord {
+            mac: "ctrl-cmd-f",
+            other: "f11",
+        },
+        action: Some(ShortcutAction::ToggleCallFullScreen),
         context: Some("Twayblade"),
     },
     Shortcut {
@@ -317,6 +344,16 @@ pub const SHORTCUTS: &[Shortcut] = &[
         context: None,
     },
     Shortcut {
+        area: Area::Window,
+        label: "Close Settings",
+        keys: KeyChord {
+            mac: "cmd-w",
+            other: "ctrl-w",
+        },
+        action: Some(ShortcutAction::CloseWindow),
+        context: Some("Twayblade"),
+    },
+    Shortcut {
         area: Area::Navigation,
         label: "Find conversation",
         keys: KeyChord {
@@ -344,6 +381,26 @@ pub const SHORTCUTS: &[Shortcut] = &[
             other: "ctrl-k",
         },
         action: Some(ShortcutAction::FindConversation),
+        context: Some("Twayblade"),
+    },
+    Shortcut {
+        area: Area::Navigation,
+        label: "Move to next area",
+        keys: KeyChord {
+            mac: "f6",
+            other: "f6",
+        },
+        action: Some(ShortcutAction::FocusNextArea),
+        context: Some("Twayblade"),
+    },
+    Shortcut {
+        area: Area::Navigation,
+        label: "Move to previous area",
+        keys: KeyChord {
+            mac: "shift-f6",
+            other: "shift-f6",
+        },
+        action: Some(ShortcutAction::FocusPreviousArea),
         context: Some("Twayblade"),
     },
     Shortcut {
@@ -615,6 +672,27 @@ pub const SHORTCUTS: &[Shortcut] = &[
             other: "ctrl-shift-l",
         },
         action: Some(ShortcutAction::FormatLink),
+        context: Some("Composer"),
+    },
+    Shortcut {
+        area: Area::Composer,
+        label: "Bulleted list",
+        keys: KeyChord {
+            // As with Quote, macOS matches the typed character.
+            mac: "cmd-*",
+            other: "ctrl-shift-8",
+        },
+        action: Some(ShortcutAction::FormatBulletList),
+        context: Some("Composer"),
+    },
+    Shortcut {
+        area: Area::Composer,
+        label: "Numbered list",
+        keys: KeyChord {
+            mac: "cmd-&",
+            other: "ctrl-shift-7",
+        },
+        action: Some(ShortcutAction::FormatNumberedList),
         context: Some("Composer"),
     },
     Shortcut {

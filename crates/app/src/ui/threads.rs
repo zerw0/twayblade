@@ -10,12 +10,13 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
         input::{InputEvent, Textarea, TextareaState},
-        message_scroller::{MessageScroller, MessageScrollerState},
         *,
     },
     *,
 };
 use std::ops::Range;
+
+use super::message_scroller::{MessageScroller, MessageScrollerState};
 
 pub(crate) struct ThreadPanel {
     pub room: String,
@@ -34,6 +35,8 @@ pub(crate) struct ThreadPanel {
     pub exhausted: bool,
     pub receipt: Option<String>,
     pub receipt_retry_after: std::time::Instant,
+    /// Files stacked in the reply field, sent with the next reply.
+    pub attachments: crate::ui::attachments::AttachmentStack,
 }
 
 impl MatrixApp {
@@ -56,6 +59,16 @@ impl MatrixApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_thread_event_inner(root, true, window, cx);
+    }
+
+    pub(crate) fn open_thread_event_inner(
+        &mut self,
+        root: String,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let row = self
             .snapshot
             .messages
@@ -67,13 +80,30 @@ impl MatrixApp {
                 event_id: Some(root),
                 ..Default::default()
             });
-        self.open_thread_root(row, window, cx);
+        self.open_thread_root_inner(row, record_history, window, cx);
     }
 
     fn open_thread_root(&mut self, root: Message, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_thread_root_inner(root, true, window, cx);
+    }
+
+    fn open_thread_root_inner(
+        &mut self,
+        root: Message,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(room) = self.navigation.selected_room.clone() else {
             return;
         };
+        // People picked in another thread's reply don't carry over.
+        self.thread_mentions.clear();
+        self.mention_completion = None;
+        let before = self.current_nav_page();
+        self.pending_history_thread = None;
+        self.management = None;
+        self.search_open = false;
         self.close_profile(cx);
         self.details_open = false;
         self.thread_request = self.thread_request.wrapping_add(1);
@@ -93,10 +123,16 @@ impl MatrixApp {
             let subscription = cx.subscribe_in(
                 &input,
                 window,
-                move |this, _, event: &InputEvent, window, cx| {
+                move |this, state, event: &InputEvent, window, cx| {
                     if this.thread.as_ref().is_some_and(|t| {
                         t.room == target.0 && t.root.event_id.as_ref() == Some(&target.1)
                     }) {
+                        if matches!(event, InputEvent::Change) {
+                            let text = state.read(cx).value().to_string();
+                            this.edit_text_changed(true, &text);
+                            let cursor = state.read(cx).cursor();
+                            this.update_mention_completion(true, text, cursor);
+                        }
                         if matches!(event, InputEvent::PressEnter { .. }) {
                             this.send_thread(window, cx);
                         }
@@ -117,13 +153,36 @@ impl MatrixApp {
                 .cloned()
                 .enumerate()
                 .map(|(ix, mut m)| {
-                    m.body = [
-                        "The native layout is ready to review.",
-                        "The compact spacing works well here.",
-                        "I’ll check keyboard navigation next.",
-                        "Thanks, I’ll review the screenshots.",
-                    ][ix]
-                        .into();
+                    if model::showcase() {
+                        let (name, body) = [
+                            ("Kai", "The new welcome step is much clearer."),
+                            ("Sam", "Could the account picker remember the last server?"),
+                            ("Mira", "Good idea, I’ll add it to v4."),
+                            (model::OWN_NAME, "Left two notes on the permissions screen."),
+                        ][ix];
+                        m.sender = if name == model::OWN_NAME {
+                            self.snapshot.user_id.clone()
+                        } else {
+                            format!("@{}:preview.invalid", name.to_lowercase())
+                        };
+                        m.display_name = name.into();
+                        m.body = body.into();
+                        m.rich = None;
+                        m.reactions.clear();
+                        m.read_by.clear();
+                        m.reply_to = None;
+                        m.membership = None;
+                        m.event_id = Some(format!("$thread-{ix}:preview.invalid"));
+                        m.id = format!("thread-{ix}");
+                    } else {
+                        m.body = [
+                            "The native layout is ready to review.",
+                            "The compact spacing works well here.",
+                            "I’ll check keyboard navigation next.",
+                            "Thanks, I’ll review the screenshots.",
+                        ][ix]
+                            .into();
+                    }
                     m.reply = None;
                     m.thread_replies = 0;
                     m.new_messages = false;
@@ -152,7 +211,9 @@ impl MatrixApp {
             scroller,
             composer,
             ready: self.preview,
-            status: if self.preview {
+            status: if self.preview && model::showcase() {
+                String::new()
+            } else if self.preview {
                 "Sample data · Thread preview".into()
             } else {
                 "Loading thread…".into()
@@ -163,7 +224,11 @@ impl MatrixApp {
             exhausted: false,
             receipt: None,
             receipt_retry_after: std::time::Instant::now(),
+            attachments: Default::default(),
         });
+        if record_history {
+            self.record_history(before);
+        }
         if !self.preview {
             let account = self.snapshot.account_instance;
             self.job(
@@ -348,7 +413,13 @@ impl MatrixApp {
             return;
         };
         let body = t.composer.read(cx).value().to_string();
-        if !t.ready || t.sending || body.trim().is_empty() {
+        let has_text = !body.trim().is_empty();
+        // Wait for every stacked attachment so none is left behind.
+        if !t.ready
+            || t.sending
+            || (!has_text && t.attachments.drafts.is_empty())
+            || t.attachments.pending > 0
+        {
             return;
         }
         t.sending = true;
@@ -357,22 +428,57 @@ impl MatrixApp {
         let room = t.room.clone();
         let root = t.root.event_id.clone().expect("remote root");
         let request = t.request;
+        let staged = std::mem::take(&mut t.attachments.drafts);
+        let mentions = std::mem::take(&mut self.thread_mentions);
+        let stack_request = t.attachments.request;
         let account = self.snapshot.account_instance;
         self.job(
             window,
             cx,
-            move |b| b.thread_action(room, root, account, request, ThreadAction::Send(body)),
-            move |this, result, window, cx| {
+            move |b| {
+                // Attachments first, in order, then the text; stop at the first failure.
+                let mut staged = staged.into_iter();
+                while let Some(item) = staged.next() {
+                    if let Err(error) = b.thread_action(
+                        room.clone(),
+                        root.clone(),
+                        account,
+                        request,
+                        ThreadAction::Attach(item.draft),
+                    ) {
+                        return (Err(error), staged.collect::<Vec<_>>());
+                    }
+                }
+                let result = if has_text {
+                    b.thread_action(
+                        room,
+                        root,
+                        account,
+                        request,
+                        ThreadAction::Send(body, mentions),
+                    )
+                } else {
+                    Ok(false)
+                };
+                (result, Vec::new())
+            },
+            move |this, (result, unsent), window, cx| {
                 if this.snapshot.account_instance != account {
                     return;
                 }
-                if result.is_ok() && input.read(cx).value().as_str() == sent {
+                if has_text && result.is_ok() && input.read(cx).value().as_str() == sent {
                     input.update(cx, |s, cx| s.set_value("", window, cx));
                 }
                 if let Some(t) = &mut this.thread
                     && t.request == request
                 {
                     t.sending = false;
+                    // Put unsent attachments back in the same thread.
+                    if !unsent.is_empty() && t.attachments.request == stack_request {
+                        let mut restored = unsent;
+                        restored.append(&mut t.attachments.drafts);
+                        t.attachments.drafts = restored;
+                    }
                     if let Err(e) = result {
                         t.status = e.to_string();
                     }
@@ -423,8 +529,10 @@ impl MatrixApp {
         root.thread_replies = 0;
         root.thread_unread = 0;
         v_flex()
+            // 360 px, never wider than the panel region, which caps it against
+            // the window. A percentage here would be of the region instead.
             .w(px(360.))
-            .max_w(relative(0.36))
+            .max_w_full()
             .h_full()
             .flex_none()
             .border_l_1()
@@ -484,16 +592,27 @@ impl MatrixApp {
                 )
             })
             .child(
-                MessageScroller::new("thread-messages", t.scroller.clone(), move |ix, _, cx| {
-                    weak.update(cx, |this, cx| {
-                        let t = this.thread.as_ref().expect("thread scroller");
-                        this.message_group_from(ix, &t.messages, &t.groups, true, cx)
-                    })
-                    .unwrap_or_else(|_| div().into_any_element())
-                })
-                .flex_1()
-                .min_h_0()
-                .with_row_style(StyleRefinement::default().px_0().pb_0()),
+                v_flex()
+                    .id("thread-area")
+                    .track_focus(&self.thread_area)
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        MessageScroller::new(
+                            "thread-messages",
+                            t.scroller.clone(),
+                            move |ix, _, cx| {
+                                weak.update(cx, |this, cx| {
+                                    let t = this.thread.as_ref().expect("thread scroller");
+                                    this.message_group_from(ix, &t.messages, &t.groups, true, cx)
+                                })
+                                .unwrap_or_else(|_| div().into_any_element())
+                            },
+                        )
+                        .flex_1()
+                        .min_h_0()
+                        .with_row_style(StyleRefinement::default().px_0().pb_0()),
+                    ),
             )
             .when(!t.status.is_empty(), |v| {
                 v.child(
@@ -511,19 +630,25 @@ impl MatrixApp {
                     .px(px(12.))
                     .pt(px(4.))
                     .pb(px(12.))
+                    .children(self.mention_panel(true, cx).map(|panel| {
+                        crate::ui::motion::rise(
+                            div().pb(px(4.)).child(panel),
+                            "thread-mention-list-motion",
+                            self.snapshot.reduce_motion,
+                        )
+                    }))
                     .children(self.edit_bar(true, cx))
                     .child(
-                        h_flex()
-                            .items_end()
-                            .gap(px(2.))
-                            .min_h(px(32.))
-                            .py(px(3.))
-                            .pl(px(10.))
-                            .pr(px(3.))
-                            .rounded(px(16.))
+                        // The main composer's box: the field, then a toolbar
+                        // row with the send button at the same size.
+                        v_flex()
+                            .rounded(px(9.))
                             .border_1()
                             .border_color(cx.theme().input)
                             .bg(crate::theme::palette(cx).field)
+                            .when(!t.attachments.is_empty(), |field| {
+                                field.child(self.attachment_tray(true, cx))
+                            })
                             .child(
                                 self.composer_keys(div().id("thread-composer-panel"), true, cx)
                                     // ↑/↓ start or step an edit before the
@@ -565,33 +690,91 @@ impl MatrixApp {
                                             }
                                         },
                                     ))
-                                    .flex_1()
                                     .min_w_0()
-                                    .py(px(1.))
+                                    .px(px(12.))
+                                    .pt(px(8.))
+                                    .pb(px(2.))
+                                    .child({
+                                        let composer = t.composer.clone();
+                                        self.thread_selection_bar
+                                            .update(cx, |bar, cx| bar.track(&composer, cx));
+                                        self.thread_selection_bar.clone()
+                                    })
                                     .child(
                                         Textarea::new(&t.composer)
+                                            .context_menu(
+                                                crate::ui::keyboard::composer_context_menu(
+                                                    t.composer.clone(),
+                                                ),
+                                            )
                                             .accessibility_id("thread-composer")
                                             .aria_label("Reply in thread")
                                             .appearance(false)
                                             .w_full()
-                                            .disabled(!t.ready),
+                                            .disabled(!t.ready)
+                                            .on_paste({
+                                                let paste_target = cx.weak_entity();
+                                                move |clipboard, window, cx| {
+                                                    paste_target
+                                                        .update(cx, |this, cx| {
+                                                            this.paste_attachment(
+                                                                true, clipboard, window, cx,
+                                                            )
+                                                        })
+                                                        .unwrap_or(false)
+                                                }
+                                            }),
                                     ),
                             )
                             .child(
-                                Button::new("thread-send")
-                                    .primary()
-                                    .xsmall()
-                                    .rounded(px(12.))
-                                    .icon(assets::IconName::ArrowUp)
-                                    .accessibility_label("Send thread reply")
-                                    .tooltip("Send Reply  ↩")
-                                    .disabled(self.preview || !t.ready || empty || t.sending)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.send_thread(window, cx)
-                                    })),
+                                h_flex()
+                                    .h(px(34.))
+                                    .px(px(6.))
+                                    .gap(px(2.))
+                                    .items_center()
+                                    .child(div().flex_1())
+                                    .child(
+                                        Button::new("thread-attach-file")
+                                            .ghost()
+                                            .size(px(26.))
+                                            .icon(assets::IconName::Paperclip)
+                                            .accessibility_label("Attach file")
+                                            .tooltip("Attach File…")
+                                            .disabled(
+                                                self.preview || !t.ready || t.attachments.full(),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.choose_attachment(true, window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("thread-send")
+                                            .primary()
+                                            .h(px(26.))
+                                            .w(px(30.))
+                                            .rounded(px(6.))
+                                            .icon(assets::IconName::Send)
+                                            .accessibility_label("Send thread reply")
+                                            .tooltip("Send Reply  ↩")
+                                            .disabled(
+                                                self.preview
+                                                    || !t.ready
+                                                    || (empty && t.attachments.drafts.is_empty())
+                                                    || t.attachments.pending > 0
+                                                    || t.sending,
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.send_thread(window, cx)
+                                            })),
+                                    ),
                             ),
                     ),
             )
+            // Files dropped on the thread go with the reply, not the main message.
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.add_attachments(true, paths.0.iter().cloned(), window, cx);
+                cx.stop_propagation();
+            }))
             .into_any_element()
     }
 }

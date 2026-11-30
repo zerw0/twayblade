@@ -20,6 +20,10 @@ pub(super) fn set_appearance(value: Appearance, cx: &mut App) {
 }
 use gpui_kit::{App, Global, Hsla, Pixels, Rgba, rgb};
 thread_local! { static UI_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) }; }
+/// What 100% in Settings › Appearance means: the layout is drawn in points
+/// sized for a compact panel, which read as too small in a full window.
+/// UI tests measure layouts at the nominal size.
+const BASE_SCALE: f32 = if cfg!(test) { 1. } else { 1.2 };
 /// All frontend pixel dimensions share this scale. OS window bounds remain OS pixels.
 pub(super) fn scaled_px(value: f32) -> Pixels {
     gpui_kit::px(value * UI_SCALE.with(|scale| scale.get()))
@@ -40,6 +44,22 @@ pub(super) fn font_or_default(
 #[derive(Clone, Copy, Default, PartialEq)]
 struct SystemAccent(Option<[f32; 3]>);
 impl Global for SystemAccent {}
+
+/// Title bar and space rail colours for schemes that set their own instead
+/// of deriving them from the sidebar.
+#[derive(Clone, Copy, Default)]
+struct SchemeChrome(Option<(u32, u32)>);
+impl Global for SchemeChrome {}
+
+/// (title bar, space rail) a scheme sets itself.
+fn scheme_chrome(scheme: Scheme, dark: bool) -> Option<(u32, u32)> {
+    match (scheme, dark) {
+        // Discord's server list and title bar.
+        (Scheme::Discord, true) => Some((0x1e1f22, 0x1e1f22)),
+        (Scheme::Discord, false) => Some((0xe3e5e8, 0xe3e5e8)),
+        _ => None,
+    }
+}
 
 pub(super) fn set_system_accent(accent: Option<[f32; 3]>, cx: &mut App) -> bool {
     let accent = accent.filter(|rgb| {
@@ -130,6 +150,33 @@ pub(crate) fn surfaces(scheme: Scheme, dark: bool) -> [u32; 6] {
         // Catppuccin Latte and Mocha.
         (Scheme::Catppuccin, false) => [0xeff1f5, 0xe6e9ef, 0x4c4f69, 0x585b73, 0xdce0e8, 0xccd0da],
         (Scheme::Catppuccin, true) => [0x1e1e2e, 0x181825, 0xcdd6f4, 0xa6adc8, 0x313244, 0x45475a],
+        // Discord's light and dark themes; dark is 1:1 (#180) apart from the
+        // secondary text, lifted from 0x949ba4 to reach 4.5:1 on the composer.
+        (Scheme::Discord, false) => [0xffffff, 0xf2f3f5, 0x313338, 0x5c5e66, 0xebedef, 0xe3e5e8],
+        (Scheme::Discord, true) => [0x313338, 0x2b2d31, 0xdbdee1, 0xa1a8af, 0x383a40, 0x3f4147],
+        // Editor and terminal themes (#178). Where a theme's comment or
+        // secondary colour falls below 4.5:1, it is moved toward the text ink
+        // just far enough; surfaces keep the theme's own values.
+        (Scheme::Dracula, _) => [0x282a36, 0x21222c, 0xf8f8f2, 0xb2b8cd, 0x44475a, 0x6272a4],
+        // Tokyo Night Day and Night.
+        (Scheme::TokyoNight, false) => [0xe1e2e7, 0xd0d5e3, 0x2d4f9e, 0x445180, 0xc4c8da, 0xa8aecb],
+        (Scheme::TokyoNight, true) => [0x1a1b26, 0x16161e, 0xc0caf5, 0xa9b1d6, 0x292e42, 0x3b4261],
+        // One Light and One Dark.
+        (Scheme::OneDark, false) => [0xfafafa, 0xf0f0f1, 0x383a42, 0x61646e, 0xe5e5e6, 0xd4d4d4],
+        (Scheme::OneDark, true) => [0x282c34, 0x21252b, 0xabb2bf, 0x9da5b4, 0x2c313a, 0x3e4451],
+        (Scheme::Monokai, _) => [0x272822, 0x1e1f1c, 0xf8f8f2, 0xaea991, 0x3e3d32, 0x49483e],
+        // Everforest medium, light and dark.
+        (Scheme::Everforest, false) => [0xfdf6e3, 0xefebd4, 0x4b565c, 0x5c6a72, 0xf4f0d9, 0xe0dcc7],
+        (Scheme::Everforest, true) => [0x2d353b, 0x232a2e, 0xd3c6aa, 0xa2ada5, 0x343f44, 0x475258],
+        // Rosé Pine Dawn and Rosé Pine.
+        (Scheme::RosePine, false) => [0xfaf4ed, 0xfffaf3, 0x575279, 0x67637d, 0xf2e9e1, 0xdfdad9],
+        (Scheme::RosePine, true) => [0x191724, 0x1f1d2e, 0xe0def4, 0x908caa, 0x26233a, 0x403d52],
+        // Kanagawa Lotus and Wave.
+        (Scheme::Kanagawa, false) => [0xf2ecbc, 0xe5ddb0, 0x545464, 0x5d5d59, 0xe7dba0, 0xc9cbd1],
+        (Scheme::Kanagawa, true) => [0x1f1f28, 0x16161d, 0xdcd7ba, 0xc8c093, 0x2a2a37, 0x54546d],
+        // Tomorrow and Tomorrow Night, as on terminal.sexy.
+        (Scheme::Tomorrow, false) => [0xffffff, 0xefefef, 0x4d4d4c, 0x60625e, 0xe0e0e0, 0xd6d6d6],
+        (Scheme::Tomorrow, true) => [0x1d1f21, 0x282a2e, 0xc5c8c6, 0xa6a7a6, 0x373b41, 0x4d5057],
         (Scheme::Custom, false) => [0xeff1f5, 0xe6e9ef, 0x4c4f69, 0x585b73, 0xdce0e8, 0xccd0da],
         (Scheme::Custom, true) => [0x1e1e2e, 0x181825, 0xcdd6f4, 0xa6adc8, 0x313244, 0x45475a],
         (_, false) => [0xffffff, 0xf3f3f5, 0x1c1c1e, 0x66666e, 0xebebef, 0xdcdce0],
@@ -235,6 +282,48 @@ pub(super) fn accent_bytes(color: Hsla) -> [u8; 3] {
     let value: Rgba = color.into();
     [value.r, value.g, value.b].map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
 }
+/// Named schemes own their accent; OS and saved accent overrides belong only
+/// to System. Custom has no accent field, so use its Catppuccin base accent.
+fn scheme_accent(
+    scheme: Scheme,
+    dark: bool,
+    system: Option<[f32; 3]>,
+    saved: Option<[u8; 3]>,
+) -> Rgba {
+    if scheme == Scheme::System
+        && let Some([r, g, b]) = saved
+            .map(|value| value.map(|v| f32::from(v) / 255.))
+            .or(system)
+    {
+        return Rgba { r, g, b, a: 1. };
+    }
+    rgb(match (scheme, dark) {
+        (Scheme::Solarized, _) => 0x268bd2,
+        (Scheme::Gruvbox, true) => 0x83a598,
+        (Scheme::Gruvbox, false) => 0x076678,
+        (Scheme::Nord, _) => 0x88c0d0,
+        (Scheme::Discord, _) => 0x5865f2,
+        (Scheme::Dracula, _) => 0xbd93f9,
+        (Scheme::TokyoNight, true) => 0x7aa2f7,
+        (Scheme::TokyoNight, false) => 0x2e7de9,
+        (Scheme::OneDark, true) => 0x61afef,
+        (Scheme::OneDark, false) => 0x4078f2,
+        (Scheme::Monokai, _) => 0x66d9ef,
+        (Scheme::Everforest, true) => 0xa7c080,
+        (Scheme::Everforest, false) => 0x8da101,
+        (Scheme::RosePine, true) => 0xc4a7e7,
+        (Scheme::RosePine, false) => 0x907aa9,
+        (Scheme::Kanagawa, true) => 0x7e9cd8,
+        (Scheme::Kanagawa, false) => 0x4d699b,
+        (Scheme::Tomorrow, true) => 0x81a2be,
+        (Scheme::Tomorrow, false) => 0x4271ae,
+        (Scheme::Catppuccin | Scheme::Custom, true) => 0xcba6f7,
+        (Scheme::Catppuccin | Scheme::Custom, false) => 0x8839ef,
+        (_, true) => 0x0070df,
+        (_, false) => 0x0064d2,
+    })
+}
+
 fn effective_accent(accent: Rgba, high_contrast: bool) -> Rgba {
     if !high_contrast {
         return accent;
@@ -276,13 +365,15 @@ pub(super) fn apply(cx: &mut App) {
                 ThemeMode::Light
             },
         ),
+        scheme if scheme.dark_only() => Some(ThemeMode::Dark),
         _ => match preferences.variant {
             Variant::System => None,
             Variant::Light => Some(ThemeMode::Light),
             Variant::Dark => Some(ThemeMode::Dark),
         },
     };
-    UI_SCALE.with(|scale| scale.set(f32::from(preferences.scale.clamp(85, 150)) / 100.));
+    UI_SCALE
+        .with(|scale| scale.set(f32::from(preferences.scale.clamp(85, 150)) / 100. * BASE_SCALE));
     let installed = cx.text_system().all_font_names();
     let defaults = Theme::default();
     let interface_font = font_or_default(
@@ -306,6 +397,8 @@ pub(super) fn apply(cx: &mut App) {
         // appearance; otherwise the last forced mode sticks until the OS changes.
         None => Theme::sync_system_appearance(None, cx),
     }
+    let dark = Theme::global(cx).is_dark();
+    cx.set_global(SchemeChrome(scheme_chrome(preferences.scheme, dark)));
     Theme::update(cx, |theme| {
         let dark = theme.is_dark();
         let [background, sidebar, text, muted, secondary, border] =
@@ -321,20 +414,7 @@ pub(super) fn apply(cx: &mut App) {
         theme.radius = px(8.);
         theme.radius_lg = px(14.);
         let colors = &mut theme.colors;
-        let custom = preferences
-            .accent
-            .map(|value| value.map(|v| f32::from(v) / 255.));
-        let accent: Rgba = custom
-            .or(system)
-            .map(|[r, g, b]| Rgba { r, g, b, a: 1. })
-            .unwrap_or_else(|| {
-                rgb(match (preferences.scheme, dark) {
-                    (Scheme::Catppuccin, true) => 0xcba6f7,
-                    (Scheme::Catppuccin, false) => 0x8839ef,
-                    _ if dark => 0x0070df,
-                    _ => 0x0064d2,
-                })
-            });
+        let accent = scheme_accent(preferences.scheme, dark, system, preferences.accent);
         let accent = effective_accent(accent, preferences.scheme == Scheme::HighContrast);
         let primary: Hsla = accent.into();
         let on_primary = foreground(accent);
@@ -426,9 +506,16 @@ pub(super) fn palette(cx: &App) -> Palette {
         l: (color.l + amount).clamp(0., 1.),
         ..color
     };
+    let own = cx.try_global::<SchemeChrome>().and_then(|chrome| chrome.0);
     Palette {
-        chrome: shift(theme.sidebar, if dark { 0.03 } else { -0.03 }),
-        rail: shift(theme.sidebar, if dark { -0.04 } else { -0.05 }),
+        chrome: own.map_or_else(
+            || shift(theme.sidebar, if dark { 0.03 } else { -0.03 }),
+            |(chrome, _)| rgb(chrome).into(),
+        ),
+        rail: own.map_or_else(
+            || shift(theme.sidebar, if dark { -0.04 } else { -0.05 }),
+            |(_, rail)| rgb(rail).into(),
+        ),
         selection: theme.primary.opacity(if dark { 0.18 } else { 0.12 }),
         pill: pick(0xffffff, 0x56565c),
         online: pick(0x248a3d, 0x30d158),
@@ -543,6 +630,22 @@ mod tests {
     palette_test!(nord_dark, Nord, true);
     palette_test!(catppuccin_light, Catppuccin, false);
     palette_test!(catppuccin_dark, Catppuccin, true);
+    palette_test!(discord_light, Discord, false);
+    palette_test!(discord_dark, Discord, true);
+    palette_test!(dracula, Dracula, true);
+    palette_test!(tokyo_night_light, TokyoNight, false);
+    palette_test!(tokyo_night_dark, TokyoNight, true);
+    palette_test!(one_light, OneDark, false);
+    palette_test!(one_dark, OneDark, true);
+    palette_test!(monokai, Monokai, true);
+    palette_test!(everforest_light, Everforest, false);
+    palette_test!(everforest_dark, Everforest, true);
+    palette_test!(rose_pine_light, RosePine, false);
+    palette_test!(rose_pine_dark, RosePine, true);
+    palette_test!(kanagawa_light, Kanagawa, false);
+    palette_test!(kanagawa_dark, Kanagawa, true);
+    palette_test!(tomorrow_light, Tomorrow, false);
+    palette_test!(tomorrow_dark, Tomorrow, true);
     palette_test!(custom_light, Custom, false);
     palette_test!(custom_dark, Custom, true);
     #[test]
@@ -606,6 +709,43 @@ mod tests {
         assert!(contrast(readable_accent(navy, black, true), black) >= 4.5);
         // An already readable accent is left unchanged.
         assert!(readable_accent(navy, white, false) == navy);
+    }
+
+    #[test]
+    fn accent_overrides_apply_only_to_system() {
+        let system = Some([1., 0., 0.]);
+        let saved = Some([0, 255, 0]);
+        for dark in [false, true] {
+            assert_eq!(
+                hex(scheme_accent(Scheme::System, dark, system, None)),
+                0xff0000
+            );
+            assert_eq!(
+                hex(scheme_accent(Scheme::System, dark, system, saved)),
+                0x00ff00
+            );
+            for scheme in Scheme::ALL {
+                if scheme == Scheme::System {
+                    continue;
+                }
+                let accent = scheme_accent(scheme, dark, system, saved);
+                assert_eq!(accent, scheme_accent(scheme, dark, None, None));
+                let accent = effective_accent(accent, scheme == Scheme::HighContrast);
+                let minimum = if scheme == Scheme::HighContrast {
+                    7.
+                } else {
+                    4.5
+                };
+                assert!(contrast(accent, foreground(accent).into()) >= minimum);
+                let background = rgb(surfaces(scheme, dark)[0]);
+                assert!(
+                    contrast(
+                        readable_accent_to(accent, background, dark, minimum),
+                        background,
+                    ) >= minimum
+                );
+            }
+        }
     }
 
     #[test]

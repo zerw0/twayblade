@@ -96,6 +96,32 @@ fn tone_variants(emoji: &'static emojis::Emoji) -> Option<Vec<&'static emojis::E
         .collect();
     (variants.len() == 6).then_some(variants)
 }
+/// A button with an emoji on it.
+///
+/// A `Button` clips its content to its padded interior (a 34 px button keeps
+/// about 20 px), and some emoji draw art across their whole glyph box: the melting
+/// face's drips, the hugging face's hands, the shaking face's motion lines.
+/// Drawn inside the button those are cut off. So the system emoji is drawn by
+/// a sibling stacked on top, which nothing clips. It takes no pointer input,
+/// so the button underneath still handles hover, press, focus and the label.
+fn glyph_button(button: Button, extent: f32, glyph: &str, size: f32) -> AnyElement {
+    div()
+        .relative()
+        .flex_none()
+        .size(px(extent))
+        .child(button)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().text_size(px(size)).child(glyph.to_owned())),
+        )
+        .into_any_element()
+}
+
 fn grid(query: &str, preferences: &Preferences) -> Grid {
     let mut grid = Grid {
         emojis: Vec::new(),
@@ -288,8 +314,31 @@ impl MatrixApp {
             .update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }
+    /// A click outside the open picker closes it, leaving focus where the
+    /// click put it. Inline `:shortcode` suggestions follow the typing instead.
+    pub(crate) fn dismiss_emoji(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if self
+            .emoji_picker
+            .as_ref()
+            .is_some_and(|picker| picker.completion.is_none())
+        {
+            self.emoji_picker = None;
+            self.emoji_dismissed = Some(at);
+            cx.notify();
+        }
+    }
     /// The composer's Emoji button opens the picker, or closes it when open.
-    pub(crate) fn toggle_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_emoji(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // When the press of this same click closed the picker (`dismiss_emoji`,
+        // which fires first), the click must not open it again.
+        if self.emoji_dismissed.take() == Some(at) {
+            return;
+        }
         if self.emoji_picker.is_some() {
             self.close_emoji(window, cx);
         } else {
@@ -422,47 +471,51 @@ impl MatrixApp {
         }
         cx.notify();
     }
+    /// The inline `:shortcode` list (not the full picker) is open.
+    pub(crate) fn emoji_completion_open(&self) -> bool {
+        self.emoji_picker
+            .as_ref()
+            .is_some_and(|picker| picker.completion.is_some())
+    }
+
+    /// A key for the open picker or `:shortcode` list; true when it used it.
     pub(crate) fn emoji_key(
         &mut self,
-        event: &KeyDownEvent,
+        key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(picker) = &self.emoji_picker else {
-            return;
+            return false;
         };
         if picker.tones.is_some() {
             let tone = picker.tone_selected;
-            match event.keystroke.key.as_str() {
+            match key {
                 "escape" => self.emoji_picker.as_mut().unwrap().tones = None,
                 "enter" => self.choose_tone(tone, window, cx),
                 "left" | "right" => {
-                    let step = if event.keystroke.key == "left" { 5 } else { 1 };
+                    let step = if key == "left" { 5 } else { 1 };
                     self.emoji_picker.as_mut().unwrap().tone_selected = (tone + step) % 6;
                 }
-                _ => return,
+                _ => return false,
             }
             cx.stop_propagation();
             window.prevent_default();
             cx.notify();
-            return;
+            return true;
         }
         let values = self.emoji_results(cx);
         let selected = picker.selected;
-        let step = if picker.completion.is_some() {
-            1
-        } else {
-            COLUMNS
-        };
-        match event.keystroke.key.as_str() {
+        let inline = picker.completion.is_some();
+        let step = if inline { 1 } else { COLUMNS };
+        match key {
             "escape" => self.close_emoji(window, cx),
-            "enter" => {
-                if selected < values.len() {
-                    self.pick_emoji(selected, window, cx);
-                }
-            }
+            // An empty `:shortcode` list leaves Return to the composer.
+            "enter" if selected < values.len() => self.pick_emoji(selected, window, cx),
+            "enter" if inline => return false,
+            "enter" => {}
             "up" | "down" | "left" | "right" if !values.is_empty() => {
-                let offset = match event.keystroke.key.as_str() {
+                let offset = match key {
                     "up" => -(step as isize),
                     "down" => step as isize,
                     "left" => -1,
@@ -485,11 +538,12 @@ impl MatrixApp {
                     }
                 }
             }
-            _ => return,
+            _ => return false,
         }
         cx.stop_propagation();
         window.prevent_default();
         cx.notify();
+        true
     }
     pub(crate) fn emoji_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(picker) = &self.emoji_picker else {
@@ -598,21 +652,25 @@ impl MatrixApp {
                             .children(cells.clone().map(|index| {
                                 let emoji = grid.emojis[index];
                                 let tones = tone_variants(emoji).is_some();
-                                Button::new(SharedString::from(format!("emoji-{index}")))
-                                    .ghost()
-                                    .size(px(CELL))
-                                    .rounded(px(6.))
-                                    .selected(selected == index)
-                                    .accessibility_label(format!("Insert {}", emoji.name()))
-                                    .tooltip(if tones {
-                                        format!("{} · choose a skin tone", emoji.name())
-                                    } else {
-                                        emoji.name().to_owned()
-                                    })
-                                    .child(div().text_size(px(20.)).child(emoji.as_str()))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.pick_emoji(index, window, cx)
-                                    }))
+                                glyph_button(
+                                    Button::new(SharedString::from(format!("emoji-{index}")))
+                                        .ghost()
+                                        .size(px(CELL))
+                                        .rounded(px(6.))
+                                        .selected(selected == index)
+                                        .accessibility_label(format!("Insert {}", emoji.name()))
+                                        .tooltip(if tones {
+                                            format!("{} · choose a skin tone", emoji.name())
+                                        } else {
+                                            emoji.name().to_owned()
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.pick_emoji(index, window, cx)
+                                        })),
+                                    CELL,
+                                    emoji.as_str(),
+                                    20.,
+                                )
                             }))
                             .into_any_element(),
                     })
@@ -661,21 +719,25 @@ impl MatrixApp {
                     )
                     .child(h_flex().justify_between().children(
                         variants.into_iter().enumerate().map(|(tone, variant)| {
-                            Button::new(SharedString::from(format!("emoji-tone-{tone}")))
-                                .ghost()
-                                .size(px(36.))
-                                .rounded(px(7.))
-                                .selected(tone == chosen)
-                                .accessibility_label(format!(
-                                    "{}, {}",
-                                    variant.name(),
-                                    TONE_NAMES[tone]
-                                ))
-                                .tooltip(TONE_NAMES[tone])
-                                .child(div().text_size(px(22.)).child(variant.as_str()))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.choose_tone(tone, window, cx)
-                                }))
+                            glyph_button(
+                                Button::new(SharedString::from(format!("emoji-tone-{tone}")))
+                                    .ghost()
+                                    .size(px(36.))
+                                    .rounded(px(7.))
+                                    .selected(tone == chosen)
+                                    .accessibility_label(format!(
+                                        "{}, {}",
+                                        variant.name(),
+                                        TONE_NAMES[tone]
+                                    ))
+                                    .tooltip(TONE_NAMES[tone])
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.choose_tone(tone, window, cx)
+                                    })),
+                                36.,
+                                variant.as_str(),
+                                22.,
+                            )
                         }),
                     ))
                     .test_support(),

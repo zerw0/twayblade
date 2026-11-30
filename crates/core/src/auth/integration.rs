@@ -238,7 +238,7 @@ async fn encrypted_delivery_profile_and_same_device_store_restore() {
     );
     let body = format!("**isolated-e2ee-{}**", Uuid::new_v4());
     checked(
-        conversation.send(body.clone()).await,
+        conversation.send(body.clone(), &[]).await,
         "application send queue",
     );
     wait_for_message(&bob, room_id.to_string(), &body).await;
@@ -256,7 +256,7 @@ async fn encrypted_delivery_profile_and_same_device_store_restore() {
     drop(rich_updates);
     let plain = format!("plain isolated {}", Uuid::new_v4());
     checked(
-        conversation.send(plain.clone()).await,
+        conversation.send(plain.clone(), &[]).await,
         "plain application send",
     );
     wait_for_message(&bob, room_id.to_string(), &plain).await;
@@ -301,6 +301,220 @@ async fn encrypted_delivery_profile_and_same_device_store_restore() {
     eprintln!(
         "PASS: application send queue, encrypted server event and decrypted recipient timeline"
     );
+
+    // Polls (#181) in the encrypted room: Alice asks, Bob votes, Alice sees
+    // the vote, ends the poll, and a late vote is refused.
+    checked(
+        conversation
+            .send_poll(crate::conversation::PollDraft {
+                question: "Isolated poll?".into(),
+                answers: vec!["Yes".into(), "No".into()],
+                disclosed: true,
+            })
+            .await,
+        "send poll",
+    );
+    let mut bob_polls = Box::pin(bob.conversation_updates(room_id.to_string(), 4));
+    let seen = wait_snapshot(
+        &mut bob_polls,
+        |s| {
+            s.messages.iter().any(|m| {
+                m.poll
+                    .as_ref()
+                    .is_some_and(|p| p.question == "Isolated poll?")
+            })
+        },
+        "poll reaches Bob",
+    )
+    .await;
+    let row = seen
+        .messages
+        .iter()
+        .find(|m| m.poll.is_some())
+        .expect("poll row");
+    let poll = row.poll.clone().expect("poll");
+    assert!(!poll.mine && !poll.ended && poll.answers.len() == 2 && poll.disclosed);
+    let bob_conversation = seen.conversation.clone().expect("Bob timeline");
+    checked(
+        bob_conversation
+            .vote_poll(&row.id, vec![poll.answers[0].id.clone()])
+            .await,
+        "Bob votes",
+    );
+    let mut alice_polls = Box::pin(alice.conversation_updates(room_id.to_string(), 5));
+    let voted = wait_snapshot(
+        &mut alice_polls,
+        |s| {
+            s.messages.iter().any(|m| {
+                m.poll
+                    .as_ref()
+                    .is_some_and(|p| p.mine && p.voters == 1 && p.answers[0].votes == 1)
+            })
+        },
+        "Alice sees Bob's vote",
+    )
+    .await;
+    let alice_row = voted
+        .messages
+        .iter()
+        .find(|m| m.poll.is_some())
+        .expect("Alice poll row")
+        .id
+        .clone();
+    let alice_conversation = voted.conversation.clone().expect("Alice timeline");
+    checked(alice_conversation.end_poll(&alice_row).await, "end poll");
+    let ended = wait_snapshot(
+        &mut bob_polls,
+        |s| {
+            s.messages.iter().any(|m| {
+                m.poll
+                    .as_ref()
+                    .is_some_and(|p| p.ended && p.answers[0].winner)
+            })
+        },
+        "Bob sees the ended poll",
+    )
+    .await;
+    let row = ended
+        .messages
+        .iter()
+        .find(|m| m.poll.is_some())
+        .expect("ended poll");
+    assert!(matches!(
+        bob_conversation
+            .vote_poll(&row.id, vec!["answer-1".into()])
+            .await,
+        Err(crate::conversation::ConversationError::InvalidPoll)
+    ));
+    drop(alice_polls);
+    drop(bob_polls);
+    eprintln!("PASS: encrypted poll create, vote, results and end");
+
+    // Stickers (#183): a personal pack in account data, sent into the
+    // encrypted room, shown to Bob as a sticker whose picture loads.
+    let png = include_bytes!("../../../app/assets/attachment-sample.png").to_vec();
+    let uploaded = checked(
+        alice
+            .client
+            .media()
+            .upload(&mime::IMAGE_PNG, png, None)
+            .await,
+        "upload sticker picture",
+    );
+    let pack = serde_json::json!({
+        "pack": {"display_name": "Isolated pack"},
+        "images": {"wave": {"url": uploaded.content_uri.to_string(), "body": "Waving", "info": {"mimetype": "image/png"}}}
+    });
+    checked(
+        alice
+            .client
+            .account()
+            .set_account_data_raw(
+                matrix_sdk::ruma::events::GlobalAccountDataEventType::from("im.ponies.user_emotes"),
+                checked(Raw::from_json_string(pack.to_string()), "pack JSON"),
+            )
+            .await,
+        "save sticker pack",
+    );
+    let packs = alice.sticker_packs(Some(room_id.as_str())).await;
+    assert!(
+        packs.len() == 1 && packs[0].name == "Isolated pack" && packs[0].stickers.len() == 1,
+        "sticker pack listed"
+    );
+    checked(
+        conversation
+            .send_sticker(&packs[0].stickers[0])
+            .await
+            .map_err(|e| e.to_string()),
+        "send sticker",
+    );
+    let mut bob_stickers = Box::pin(bob.conversation_updates(room_id.to_string(), 6));
+    let seen = wait_snapshot(
+        &mut bob_stickers,
+        |s| {
+            s.messages
+                .iter()
+                .any(|m| m.kind == crate::conversation::MessageKind::Sticker && m.body == "Waving")
+        },
+        "sticker reaches Bob",
+    )
+    .await;
+    let sticker_row = seen
+        .messages
+        .iter()
+        .find(|m| m.kind == crate::conversation::MessageKind::Sticker)
+        .expect("sticker row")
+        .id
+        .clone();
+    let (_cancel, cancel) = tokio::sync::watch::channel(false);
+    checked(
+        seen.conversation
+            .clone()
+            .expect("Bob timeline")
+            .attachment_preview(
+                &sticker_row,
+                crate::conversation::PreviewSize::Default,
+                true,
+                cancel,
+            )
+            .await,
+        "sticker picture",
+    );
+    drop(bob_stickers);
+    eprintln!("PASS: sticker pack, encrypted sticker send and picture");
+
+    // Voice messages (#184): a recorded clip (here a generated tone) sent as
+    // Ogg Opus with its outline; Bob sees the voice message and decodes it.
+    let tone: Vec<i16> = (0..twayblade_media::voice::RATE as usize * 2)
+        .map(|n| ((n as f32 / 48_000. * 440. * std::f32::consts::TAU).sin() * 8000.) as i16)
+        .collect();
+    let ogg = checked(twayblade_media::voice::encode_ogg(&tone), "encode voice");
+    checked(
+        conversation
+            .send_voice(
+                ogg,
+                Duration::from_secs(2),
+                twayblade_media::voice::waveform(&tone, 100),
+            )
+            .await,
+        "send voice message",
+    );
+    let mut bob_voice = Box::pin(bob.conversation_updates(room_id.to_string(), 7));
+    let seen = wait_snapshot(
+        &mut bob_voice,
+        |s| {
+            s.messages.iter().any(|m| {
+                m.kind == crate::conversation::MessageKind::Voice
+                    && m.voice
+                        .as_ref()
+                        .is_some_and(|v| v.duration_ms == 2000 && !v.waveform.is_empty())
+            })
+        },
+        "voice message reaches Bob",
+    )
+    .await;
+    let voice_row = seen
+        .messages
+        .iter()
+        .find(|m| m.kind == crate::conversation::MessageKind::Voice)
+        .expect("voice row")
+        .id
+        .clone();
+    let audio = checked(
+        seen.conversation
+            .clone()
+            .expect("Bob timeline")
+            .voice_audio(&voice_row)
+            .await,
+        "download voice message",
+    );
+    let pcm = checked(twayblade_media::voice::decode_ogg(&audio), "decode voice");
+    assert!(
+        pcm.len().abs_diff(tone.len()) <= 960,
+        "voice length survives"
+    );
+    drop(bob_voice);
+    eprintln!("PASS: encrypted voice message send, details and playback audio");
 
     let notification_identity = bob.notification_identity();
     let previous_instance = bob.instance_id();
@@ -403,6 +617,93 @@ fn keychain_session_lifecycle_across_processes() {
     eprintln!("PASS: OS Keychain persistence across processes, same device, logout/store deletion");
 }
 
+/// Two accounts side by side in their own credential slots: adding, refusing
+/// a duplicate, opening either one, and signing one out without the other.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires isolated Synapse and an unlocked macOS Keychain"]
+async fn two_saved_accounts_switch_and_sign_out_independently() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/local/integration");
+    let fixture: Fixture = checked(
+        serde_json::from_slice(&checked(
+            tokio::fs::read(root.join("fixture.json")).await,
+            "read fixture",
+        )),
+        "parse fixture",
+    );
+    assert!(
+        fixture.homeserver == "https://127.0.0.1:18448",
+        "Only loopback fixture allowed"
+    );
+    let certificate = checked(
+        Certificate::from_pem(&checked(
+            tokio::fs::read(root.join("ca.crt")).await,
+            "test CA",
+        )),
+        "parse test CA",
+    );
+    let run_id = Uuid::new_v4();
+    let context = AuthContext {
+        session_store: secrets::SessionStore::new(&format!("twayblade.integration.two.{run_id}")),
+        data_dir: root.join(format!("two-accounts-{run_id}")),
+        root_certificate: Some(certificate),
+    };
+    let sign_in = |user: &'static str, password: String| {
+        login_password_in(
+            &context,
+            fixture.homeserver.clone(),
+            user.into(),
+            Zeroizing::new(password),
+        )
+    };
+    let alice = checked(sign_in("alice", fixture.alice.clone()).await, "alice");
+    let bob = checked(sign_in("bob", fixture.bob.clone()).await, "bob");
+    let alice_device = alice.client.device_id().expect("device").to_owned();
+    let users = |context: &AuthContext| {
+        checked(saved_accounts_in(context), "list")
+            .into_iter()
+            .map(|account| account.user_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(users(&context).len(), 2);
+    assert!(
+        matches!(
+            sign_in("alice", fixture.alice.clone()).await,
+            Err(AuthError::DuplicateAccount)
+        ),
+        "the same user is not saved twice"
+    );
+    assert_eq!(users(&context).len(), 2, "the refused sign-in left nothing");
+    let (alice_id, bob_id) = (alice.id(), bob.id());
+    drop((alice, bob));
+
+    // Launch opens the account added last; either can then be opened.
+    let launched = checked(restore_in(&context).await, "launch").expect("saved");
+    assert_eq!(launched.id(), bob_id);
+    drop(launched);
+    let store_id = checked(Uuid::parse_str(&alice_id), "id");
+    let alice = checked(restore_entry(&context, store_id).await, "switch").expect("alice");
+    assert_eq!(alice.client.device_id(), Some(alice_device.as_ref()));
+    checked(alice.client.whoami().await, "alice session accepted");
+    drop(alice);
+    let launched = checked(restore_in(&context).await, "relaunch").expect("saved");
+    assert_eq!(launched.id(), alice_id, "the switch is remembered");
+
+    // Signing Bob out keeps Alice.
+    let bob_store = checked(Uuid::parse_str(&bob_id), "id");
+    let bob = checked(restore_entry(&context, bob_store).await, "bob").expect("bob");
+    checked(bob.logout().await, "bob sign-out");
+    assert!(checked(context.slot(bob_store).load().await, "bob slot").is_none());
+    assert!(!context.store_path(bob_store).exists());
+    assert_eq!(users(&context), [launched.user_id()]);
+    checked(launched.client.whoami().await, "alice still signed in");
+    checked(launched.logout().await, "alice sign-out");
+    assert!(users(&context).is_empty());
+    assert!(checked(restore_in(&context).await, "empty").is_none());
+    let _ = tokio::fs::remove_dir_all(&context.data_dir).await;
+    eprintln!("PASS: two accounts, duplicate refusal, switching and independent sign-out");
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Serialize, Deserialize)]
 struct LifecycleEvidence {
@@ -464,7 +765,7 @@ async fn keychain_session_lifecycle_phase() {
             );
             assert!(
                 checked(
-                    context.session_store.load().await,
+                    context.saved_credential().await,
                     "failed login Keychain cleanup"
                 )
                 .is_none()
@@ -501,7 +802,7 @@ async fn keychain_session_lifecycle_phase() {
                 "lifecycle timeline",
             );
             let body = "isolated lifecycle sample";
-            checked(conversation.send(body.into()).await, "lifecycle send");
+            checked(conversation.send(body.into(), &[]).await, "lifecycle send");
             wait_for_message(&account, room.room_id().to_string(), body).await;
             let evidence = LifecycleEvidence {
                 device: account.client.device_id().expect("test device").to_string(),
@@ -555,7 +856,7 @@ async fn keychain_session_lifecycle_phase() {
                 "Logout retained the store directory"
             );
             assert!(
-                checked(context.session_store.load().await, "Keychain after logout").is_none(),
+                checked(context.saved_credential().await, "Keychain after logout").is_none(),
                 "Logout retained credentials"
             );
             assert!(
@@ -794,7 +1095,7 @@ async fn timeline_metadata_and_send_queue_actions() {
         "restrict test sender",
     );
     checked(
-        conversation.send("sample failed retry".into()).await,
+        conversation.send("sample failed retry".into(), &[]).await,
         "queue failing message",
     );
     let failed = wait_snapshot(
@@ -840,7 +1141,7 @@ async fn timeline_metadata_and_send_queue_actions() {
         "restrict test sender again",
     );
     checked(
-        conversation.send("sample failed cancel".into()).await,
+        conversation.send("sample failed cancel".into(), &[]).await,
         "queue cancellation sample",
     );
     let failed = wait_snapshot(
@@ -1155,6 +1456,7 @@ async fn pagination_preserves_message_identity() {
     let conversation = initial.conversation.expect("timeline");
     let mut count = initial.messages.len();
     let mut reached_start = false;
+    let mut history = 0;
     for _ in 0..10 {
         reached_start = checked(conversation.older().await, "SDK load earlier");
         let page = wait_snapshot(
@@ -1170,13 +1472,33 @@ async fn pagination_preserves_message_identity() {
         let unique: std::collections::HashSet<_> = page.messages.iter().map(|m| &m.id).collect();
         assert_eq!(unique.len(), page.messages.len());
         count = page.messages.len();
+        history = page
+            .messages
+            .iter()
+            .filter(|m| m.body.starts_with("sample history"))
+            .count();
         if reached_start {
             break;
         }
     }
+    // Rows also include room state (creation, membership); count messages.
     assert!(
-        reached_start && count == 90,
-        "Incomplete history pagination"
+        reached_start && history == 90,
+        "Incomplete history pagination: start {reached_start}, {history} of 90"
+    );
+    // Reopening the room (#173) reuses its live timeline: the first ready
+    // snapshot already holds the whole loaded history, with the same IDs.
+    drop(updates);
+    let mut reopened = Box::pin(account.conversation_updates(id.to_string(), 2));
+    let again = wait_snapshot(
+        &mut reopened,
+        |s| s.status == crate::conversation::TimelineStatus::Ready,
+        "reopened room",
+    )
+    .await;
+    assert!(
+        again.messages.len() == count && again.messages.iter().any(|m| m.id == latest),
+        "reopened room lost its loaded history"
     );
     checked(
         account.client.matrix_auth().logout().await,
@@ -1366,7 +1688,7 @@ async fn revoked_device_and_soft_logout_recovery() {
         );
         let path = account.store_path.clone();
         let device = checked(account.client.device_id().ok_or(()), "device").to_owned();
-        let before = checked(context.session_store.load().await, "saved session").unwrap();
+        let before = checked(context.saved_credential().await, "saved session").unwrap();
         let mut changes = account.session_state();
         let stream = account.room_updates();
         let sync = tokio::spawn(async move {
@@ -1461,7 +1783,7 @@ async fn revoked_device_and_soft_logout_recovery() {
             path.exists(),
             "store must be retained before recovery/confirmation"
         );
-        assert!(checked(context.session_store.load().await, "retained credential").is_some());
+        assert!(checked(context.saved_credential().await, "retained credential").is_some());
         if soft {
             assert!(
                 account
@@ -1470,7 +1792,7 @@ async fn revoked_device_and_soft_logout_recovery() {
                     .is_err()
             );
             assert!(
-                checked(context.session_store.load().await, "failed reauth record")
+                checked(context.saved_credential().await, "failed reauth record")
                     .unwrap()
                     .as_str()
                     == before.as_str(),
@@ -1494,7 +1816,7 @@ async fn revoked_device_and_soft_logout_recovery() {
             checked(second.logout().await, "second client logout");
         }
         assert!(!path.exists());
-        assert!(checked(context.session_store.load().await, "credential cleanup").is_none());
+        assert!(checked(context.saved_credential().await, "credential cleanup").is_none());
     }
 }
 
@@ -1609,11 +1931,15 @@ async fn threads_send_paginate_receipts_and_closed_unread() {
     .await;
     let alice_conversation = alice_state.conversation.expect("Alice timeline");
     checked(
-        alice_conversation.send("thread seed sample".into()).await,
+        alice_conversation
+            .send("thread seed sample".into(), &[])
+            .await,
         "start new thread through SDK",
     );
     checked(
-        alice_conversation.send("thread send sample".into()).await,
+        alice_conversation
+            .send("thread send sample".into(), &[])
+            .await,
         "send through SDK thread",
     );
     let mut bob_thread = Box::pin(bob.thread_updates(id.to_string(), root_event.to_string(), 3));
@@ -1664,7 +1990,9 @@ async fn threads_send_paginate_receipts_and_closed_unread() {
     )
     .await;
     checked(
-        bob_conversation.send("thread response sample".into()).await,
+        bob_conversation
+            .send("thread response sample".into(), &[])
+            .await,
         "Bob sends in thread",
     );
     wait_snapshot(
@@ -1677,11 +2005,67 @@ async fn threads_send_paginate_receipts_and_closed_unread() {
         "Alice receives Bob reply",
     )
     .await;
+    // A quoted reply in the main timeline points at the message it answers.
+    checked(
+        main_conversation
+            .send_reply("quoted reply sample".into(), root_event.as_str(), &[])
+            .await,
+        "send quoted reply",
+    );
+    wait_snapshot(
+        &mut main,
+        |s| {
+            s.messages.iter().any(|m| {
+                m.body.ends_with("quoted reply sample")
+                    && matches!(
+                        &m.reply,
+                        Some(crate::conversation::ReplyTarget::Ready { excerpt, .. })
+                            if excerpt.contains("thread root sample")
+                    )
+            })
+        },
+        "quoted reply shows its target",
+    )
+    .await;
+    // An attachment sent from the thread lands in the thread, not the main room.
+    let is_thread_file = |m: &crate::conversation::MessageRow| {
+        m.body == "thread-attachment.txt"
+            || m.attachment
+                .as_ref()
+                .is_some_and(|a| a.filename == "thread-attachment.txt")
+    };
+    let draft = checked(
+        alice_conversation
+            .prepare_bytes("thread-attachment.txt".into(), b"thread file".to_vec())
+            .await,
+        "prepare thread attachment",
+    );
+    checked(
+        alice_conversation.send_attachment(draft).await,
+        "send thread attachment",
+    );
+    wait_snapshot(
+        &mut bob_thread,
+        |s| s.messages.iter().any(is_thread_file),
+        "attachment arrives in the thread",
+    )
+    .await;
+    wait_snapshot(
+        &mut main,
+        |s| {
+            !s.messages.iter().any(is_thread_file)
+                && s.messages.iter().any(|m| {
+                    m.event_id.as_deref() == Some(root_event.as_str()) && m.thread_replies >= 4
+                })
+        },
+        "attachment counted on the root, not shown in the main room",
+    )
+    .await;
     drop(bob_thread);
     for ix in 0..65 {
         checked(
             alice_conversation
-                .send(format!("pagination sample {ix}"))
+                .send(format!("pagination sample {ix}"), &[])
                 .await,
             "thread send queue",
         );
@@ -1857,6 +2241,48 @@ async fn spaces_hierarchy_invites_creation_restricted_join_and_selective_leave()
     );
     let alice_sync = sync(&alice);
     let bob_sync = sync(&bob);
+
+    // Creating a space: a public space room only admins post in.
+    let created = checked(
+        alice
+            .create_space(crate::space_actions::CreateSpace {
+                name: "Created space".into(),
+                topic: "Made by create_space".into(),
+                public: true,
+            })
+            .await,
+        "create space",
+    );
+    let created_id = checked(
+        matrix_sdk::ruma::OwnedRoomId::try_from(created.as_str()),
+        "space id",
+    );
+    wait_for_room(&alice, &created_id).await;
+    let created_room = checked(
+        alice.client.get_room(&created_id).ok_or("missing"),
+        "created space",
+    );
+    assert!(created_room.is_space(), "created room is a space");
+    // The creation state arrives with sync shortly after the room.
+    let mut public = false;
+    for _ in 0..50 {
+        public = created_room.join_rule()
+            == Some(matrix_sdk::ruma::events::room::join_rules::JoinRule::Public);
+        if public {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(public, "a public space is joinable by anyone");
+    let powers = checked(created_room.power_levels().await, "space power levels");
+    assert_eq!(i64::from(powers.events_default), 100);
+    assert!(
+        alice
+            .create_space(crate::space_actions::CreateSpace::default())
+            .await
+            .is_err(),
+        "a space needs a name"
+    );
 
     let mut request = create_room::v3::Request::new();
     request.name = Some("Isolated public space".into());
@@ -2094,6 +2520,26 @@ async fn spaces_hierarchy_invites_creation_restricted_join_and_selective_leave()
         page.rooms.iter().any(|r| r.id == encrypted && r.joined),
         "joined child missing"
     );
+    // Space home: the space's own details and a subspace with its children.
+    assert!(
+        page.access == JoinAccess::Public && page.members >= 2,
+        "space home details"
+    );
+    assert!(
+        page.rooms
+            .iter()
+            .any(|r| r.id == nested_id.as_str() && r.space && r.children >= 1),
+        "subspace with its child count"
+    );
+    let nested_directory = checked(bob.directory(nested_id.as_str()).await, "open subspace");
+    let nested_page = checked(nested_directory.next_page().await, "subspace children");
+    assert!(
+        nested_page
+            .rooms
+            .iter()
+            .any(|r| r.id == encrypted && r.joined && r.members >= 2),
+        "subspace lists its joined child with members"
+    );
     checked(
         bob.join_room_or_space(restricted.room_id().as_str(), vec![via.to_string()])
             .await,
@@ -2123,6 +2569,100 @@ async fn spaces_hierarchy_invites_creation_restricted_join_and_selective_leave()
         "created child encryption",
     );
     let mut spaces = Box::pin(bob.space_updates());
+    assert!(matches!(
+        alice
+            .create_room(CreateRoom {
+                name: "No parent".into(),
+                ..Default::default()
+            })
+            .await,
+        Err(crate::space_actions::SpaceError::SpaceRequired)
+    ));
+    assert!(matches!(
+        alice
+            .create_voice_channel(CreateRoom {
+                name: "No parent".into(),
+                ..Default::default()
+            })
+            .await,
+        Err(crate::space_actions::SpaceError::SpaceRequired)
+    ));
+    let voice = checked(
+        alice
+            .create_voice_channel(CreateRoom {
+                name: "Isolated voice channel".into(),
+                parent: Some(parent_id.to_string()),
+                encrypted: false,
+                ..Default::default()
+            })
+            .await,
+        "create voice channel",
+    );
+    checked(
+        bob.join_room_or_space(&voice, vec![via.to_string()]).await,
+        "space member joins voice channel",
+    );
+    let voice_id = matrix_sdk::ruma::RoomId::parse(&voice).expect("voice channel ID");
+    wait_for_room(&bob, &voice_id).await;
+    let _voice_sync = checked(
+        bob.sync_rooms(vec![voice_id.clone()]).await,
+        "voice channel state",
+    );
+    let voice_room = bob
+        .client
+        .get_room(&voice_id)
+        .expect("joined voice channel");
+    assert_eq!(
+        crate::channels::ChannelKind::of(&voice_room),
+        crate::channels::ChannelKind::Voice
+    );
+    assert!(
+        voice_room.encryption_state().is_encrypted(),
+        "voice room encryption cannot be disabled"
+    );
+    let powers = checked(voice_room.power_levels().await, "voice channel permissions");
+    let bob_id = bob.client.user_id().expect("Bob");
+    assert!(powers.user_can_send_state(bob_id, crate::calls::native::MEMBER_EVENT.into()));
+    assert!(!powers.user_can_send_message(
+        bob_id,
+        matrix_sdk::ruma::events::MessageLikeEventType::RoomMessage
+    ));
+    assert!(!powers.user_can_send_message(
+        bob_id,
+        matrix_sdk::ruma::events::MessageLikeEventType::RoomEncrypted
+    ));
+    assert!(matches!(
+        crate::calls::NativeCall::start(&bob, &voice, true).await,
+        Err(crate::calls::CallError::InvalidRoom)
+    ));
+    bob.select_room(Some(&voice));
+    let mut voice_updates = Box::pin(bob.conversation_updates(voice.clone(), 1));
+    let voice_conversation = checked(
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let snapshot = voice_updates.next().await.expect("voice snapshot stream");
+                if let Some(conversation) = snapshot.conversation {
+                    break conversation;
+                }
+            }
+        })
+        .await,
+        "voice conversation contract",
+    );
+    assert!(matches!(
+        voice_conversation
+            .send("Must not be sent".into(), &[])
+            .await,
+        Err(crate::conversation::ConversationError::VoiceOnly)
+    ));
+    assert!(matches!(
+        voice_conversation
+            .send_reply("Must not be sent".into(), "$reply:example.org", &[])
+            .await,
+        Err(crate::conversation::ConversationError::VoiceOnly)
+    ));
+    drop(voice_updates);
+    bob.select_room(None);
     checked(
         tokio::time::timeout(Duration::from_secs(30), async {
             while let Some(snapshot) = spaces.next().await {
@@ -2149,6 +2689,81 @@ async fn spaces_hierarchy_invites_creation_restricted_join_and_selective_leave()
     assert!(
         plan.rooms.iter().any(|r| r.id == encrypted && r.shared),
         "shared child must be offered explicitly"
+    );
+    // Leaving a subspace must hide its tile without moving still-joined
+    // conversations out of the parent. The SDK's joined graph drops the left
+    // space's outgoing links, so this also verifies cached SDK state survives.
+    let nested_only = checked(
+        alice
+            .create_room(CreateRoom {
+                name: "Nested-only conversation".into(),
+                parent: Some(nested_id.to_string()),
+                encrypted: true,
+                ..Default::default()
+            })
+            .await,
+        "create nested-only conversation",
+    );
+    checked(
+        bob.join_room_or_space(&nested_only, vec![via.to_string()])
+            .await,
+        "join nested-only conversation",
+    );
+    let _nested_state = checked(
+        bob.sync_rooms(vec![nested_id.clone()]).await,
+        "cache nested hierarchy",
+    );
+    checked(
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let snapshot = spaces
+                    .next()
+                    .await
+                    .expect("space stream must remain active");
+                if snapshot.spaces.iter().any(|space| {
+                    space.id == parent_id.as_str() && space.room_ids.contains(&nested_only)
+                }) {
+                    break;
+                }
+            }
+        })
+        .await,
+        "nested room visible under parent before leaving",
+    );
+    checked(
+        bob.client
+            .get_room(&nested_id)
+            .expect("joined nested space")
+            .leave()
+            .await,
+        "leave nested space only",
+    );
+    checked(
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let snapshot = spaces
+                    .next()
+                    .await
+                    .expect("space stream must remain active");
+                if !snapshot
+                    .spaces
+                    .iter()
+                    .any(|space| space.id == nested_id.as_str())
+                    && snapshot.spaces.iter().any(|space| {
+                        space.id == parent_id.as_str() && space.room_ids.contains(&nested_only)
+                    })
+                {
+                    break;
+                }
+            }
+        })
+        .await,
+        "parent retains joined conversation through left nested space",
+    );
+    assert!(
+        bob.client
+            .get_room(&matrix_sdk::ruma::RoomId::parse(&nested_only).unwrap())
+            .is_some_and(|room| room.state() == matrix_sdk::RoomState::Joined)
     );
     checked(
         plan.leave(std::collections::HashSet::from([parent_id.to_string()]))
@@ -2590,6 +3205,334 @@ async fn encrypted_notification_delivery_and_private_preview() {
 
 #[tokio::test]
 #[ignore = "requires isolated Synapse fixture"]
+async fn inactive_account_counts_notifies_and_reopens_on_the_same_client() {
+    // What the app does for a signed-in account that is not open (#97): only
+    // its room list syncs, with no room selected, alongside another account.
+    use crate::notifications::{NotificationContext, RoomMode, RuleChange};
+    use crate::rooms::{RoomSnapshot, SyncStatus};
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/local/integration");
+    let fixture: Fixture = checked(
+        serde_json::from_slice(&checked(
+            tokio::fs::read(root.join("fixture.json")).await,
+            "fixture",
+        )),
+        "parse fixture",
+    );
+    assert!(fixture.homeserver == "https://127.0.0.1:18448");
+    let cert = checked(
+        Certificate::from_pem(&checked(tokio::fs::read(root.join("ca.crt")).await, "CA")),
+        "parse CA",
+    );
+    let run = root.join(format!("inactive-account-{}", Uuid::new_v4()));
+    let mut accounts = Vec::new();
+    for (name, password) in [("alice", &fixture.alice), ("bob", &fixture.bob)] {
+        let client = test_client(&run, name, &Uuid::new_v4().to_string(), &cert).await;
+        checked(
+            client.matrix_auth().login_username(name, password).await,
+            "isolated login",
+        );
+        accounts.push(Account::new(
+            client,
+            run.join(name),
+            secrets::SessionStore::new("twayblade.integration.unused"),
+            Arc::new(Mutex::new(())),
+        ));
+    }
+    let alice = accounts[0].clone();
+    let bob = accounts[1].clone();
+    let alice_sync = sync(&alice);
+    // Bob is the inactive account: its room list and notifications only.
+    let watch_rooms = |account: Account| {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<RoomSnapshot>();
+        let task = tokio::spawn(async move {
+            let stream = account.room_updates();
+            tokio::pin!(stream);
+            while let Some(snapshot) = stream.next().await {
+                if sender.send(snapshot).is_err() {
+                    break;
+                }
+            }
+        });
+        (task, receiver)
+    };
+    let (bob_rooms, mut bob_snapshots) = watch_rooms(bob.clone());
+    let (_context, receiver) = tokio::sync::watch::channel(NotificationContext {
+        enabled: true,
+        active: false,
+        focused_room: None,
+    });
+    let (items, mut received) = tokio::sync::mpsc::channel(8);
+    let bob_notifications = bob.clone();
+    let notifications = tokio::spawn(async move {
+        let stream = bob_notifications.notification_updates(receiver);
+        tokio::pin!(stream);
+        while let Some(item) = stream.next().await {
+            if items.send(item).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut request = create_room::v3::Request::new();
+    request.name = Some("Inactive account room".into());
+    request.invite = vec![bob.client.user_id().expect("test user").to_owned()];
+    let room = checked(alice.client.create_room(request).await, "room");
+    checked(bob.client.join_room_by_id(room.room_id()).await, "join");
+    wait_for_room(&bob, room.room_id()).await;
+    wait_for_room(&alice, room.room_id()).await;
+    let rules = checked(bob.notification_rules().await, "notification rules");
+    checked(
+        rules
+            .change(RuleChange::Room(room.room_id().to_string(), RoomMode::All))
+            .await,
+        "room notifications",
+    );
+    async fn unread_at_least(
+        snapshots: &mut tokio::sync::mpsc::UnboundedReceiver<RoomSnapshot>,
+        id: &str,
+        count: u64,
+    ) {
+        checked(
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    let snapshot = snapshots.recv().await.expect("room stream");
+                    if snapshot
+                        .rooms
+                        .iter()
+                        .any(|room| room.id == id && room.unread >= count)
+                    {
+                        break;
+                    }
+                }
+            })
+            .await,
+            "unread count",
+        );
+    }
+    let room_id = room.room_id().to_string();
+    let event = checked(
+        room.send(RoomMessageEventContent::text_plain(
+            "for the inactive account",
+        ))
+        .await,
+        "send",
+    )
+    .response
+    .event_id;
+    unread_at_least(&mut bob_snapshots, &room_id, 1).await;
+    let item = checked(
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let item = received.recv().await.expect("notification stream");
+                if item.event == event.as_str() {
+                    break item;
+                }
+            }
+        })
+        .await,
+        "notification without a selected room",
+    );
+    assert!(item.room == room.room_id().as_str() && item.sender == alice.user_id());
+
+    // Switching to Bob reuses this client: its room list stops and starts
+    // again, and it keeps following new messages.
+    bob_rooms.abort();
+    drop(bob_snapshots);
+    let (reopened, mut bob_snapshots) = watch_rooms(bob.clone());
+    checked(
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let snapshot = bob_snapshots.recv().await.expect("reopened stream");
+                if snapshot.status == SyncStatus::Connected
+                    && snapshot
+                        .rooms
+                        .iter()
+                        .any(|r| r.id == room.room_id().as_str())
+                {
+                    break;
+                }
+            }
+        })
+        .await,
+        "reopened room list",
+    );
+    checked(
+        room.send(RoomMessageEventContent::text_plain("after the switch"))
+            .await,
+        "second send",
+    );
+    unread_at_least(&mut bob_snapshots, &room_id, 2).await;
+    checked(
+        rules
+            .change(RuleChange::Room(
+                room.room_id().to_string(),
+                RoomMode::Default,
+            ))
+            .await,
+        "reset room override",
+    );
+    reopened.abort();
+    notifications.abort();
+    alice_sync.abort();
+    eprintln!("PASS: inactive account unread counts, notification and reopen on the same client");
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Synapse fixture"]
+async fn activity_previews_and_mark_all_read() {
+    // The notifications popover's data (#99): latest-message previews for
+    // listed rooms, and marking them read up to their latest event.
+    use crate::activity::PreviewBody;
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/local/integration");
+    let fixture: Fixture = checked(
+        serde_json::from_slice(&checked(
+            tokio::fs::read(root.join("fixture.json")).await,
+            "fixture",
+        )),
+        "parse fixture",
+    );
+    assert!(fixture.homeserver == "https://127.0.0.1:18448");
+    let cert = checked(
+        Certificate::from_pem(&checked(tokio::fs::read(root.join("ca.crt")).await, "CA")),
+        "parse CA",
+    );
+    let run = root.join(format!("activity-{}", Uuid::new_v4()));
+    let mut accounts = Vec::new();
+    for (name, password) in [("alice", &fixture.alice), ("bob", &fixture.bob)] {
+        let client = test_client(&run, name, &Uuid::new_v4().to_string(), &cert).await;
+        checked(
+            client.matrix_auth().login_username(name, password).await,
+            "isolated login",
+        );
+        accounts.push(Account::new(
+            client,
+            run.join(name),
+            secrets::SessionStore::new("twayblade.integration.unused"),
+            Arc::new(Mutex::new(())),
+        ));
+    }
+    let alice = accounts[0].clone();
+    let bob = accounts[1].clone();
+    let alice_sync = sync(&alice);
+    let bob_sync = sync(&bob);
+    // Encrypted, so reaction previews prove they read decrypted events (#154).
+    let encryption = InitialStateEvent::new(
+        Default::default(),
+        RoomEncryptionEventContent::with_recommended_defaults(),
+    );
+    let mut request = create_room::v3::Request::new();
+    request.name = Some("Activity room".into());
+    request.invite = vec![bob.client.user_id().expect("test user").to_owned()];
+    request.initial_state =
+        vec![checked(Raw::new(&encryption), "serialize encryption state").cast()];
+    let room = checked(alice.client.create_room(request).await, "room");
+    let alice_reactions = alice.reaction_previews();
+    let bob_reactions = bob.reaction_previews();
+    futures_util::pin_mut!(alice_reactions, bob_reactions);
+    checked(bob.client.join_room_by_id(room.room_id()).await, "join");
+    wait_for_room(&bob, room.room_id()).await;
+    wait_for_room(&alice, room.room_id()).await;
+    let body = format!("activity preview {}", Uuid::new_v4());
+    let sent = checked(
+        room.send(RoomMessageEventContent::text_plain(format!(
+            "{body}\nsecond line"
+        )))
+        .await,
+        "send",
+    );
+    let id = room.room_id().to_string();
+    let preview = checked(
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let previews = bob.room_previews(std::slice::from_ref(&id)).await;
+                if let Some(preview) = previews
+                    .into_iter()
+                    .find(|preview| preview.body == PreviewBody::Text(body.clone()))
+                {
+                    break preview;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await,
+        "latest message preview",
+    );
+    assert!(preview.sender == alice.user_id() && !preview.own && preview.room == id);
+    let bob_room = bob.client.get_room(room.room_id()).expect("bob's room");
+    checked(
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while bob_room.num_unread_messages() == 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await,
+        "unread before marking",
+    );
+    checked(
+        bob.mark_rooms_read(std::slice::from_ref(&id)).await,
+        "mark read",
+    );
+    checked(
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while bob_room.num_unread_messages() > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await,
+        "unread cleared",
+    );
+    assert!(
+        bob.mark_rooms_read(&["!missing:127.0.0.1".into()])
+            .await
+            .is_err(),
+        "an unknown room is reported"
+    );
+    // Bob reacts; both see it as the newest activity, with the message text.
+    {
+        use matrix_sdk::ruma::events::{reaction::ReactionEventContent, relation::Annotation};
+        let bob_room = bob.client.get_room(room.room_id()).expect("bob's room");
+        checked(
+            bob_room
+                .send(ReactionEventContent::new(Annotation::new(
+                    sent.response.event_id.clone(),
+                    "👍".into(),
+                )))
+                .await,
+            "react",
+        );
+        let expected = PreviewBody::Reaction {
+            key: "👍".into(),
+            target: Some(body.clone()),
+        };
+        for (stream, own, who) in [
+            (&mut alice_reactions, false, "Alice sees Bob's reaction"),
+            (&mut bob_reactions, true, "Bob sees his own reaction"),
+        ] {
+            let reaction = checked(
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    loop {
+                        let reaction = stream.next().await.expect("reaction stream");
+                        if reaction.room == id {
+                            break reaction;
+                        }
+                    }
+                })
+                .await,
+                who,
+            );
+            assert!(reaction.body == expected && reaction.own == own, "{who}");
+            assert!(reaction.sender == bob.user_id(), "{who}");
+            assert!(reaction.timestamp_ms >= preview.timestamp_ms, "{who}");
+        }
+    }
+    alice_sync.abort();
+    bob_sync.abort();
+    eprintln!("PASS: latest-message preview, reaction preview and mark all read");
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Synapse fixture"]
 async fn encrypted_message_editing_sources_navigation_and_threads() {
     use crate::conversation::{DeliveryState, EditError};
     use matrix_sdk::ruma::events::{
@@ -2887,7 +3830,7 @@ async fn encrypted_message_editing_sources_navigation_and_threads() {
     // Queued local echoes are never eligible, even though the SDK can edit them.
     room.send_queue().set_enabled(false);
     checked(
-        conversation.send("queued edit source".into()).await,
+        conversation.send("queued edit source".into(), &[]).await,
         "queue",
     );
     wait_snapshot(
@@ -2904,4 +3847,133 @@ async fn encrypted_message_editing_sources_navigation_and_threads() {
     for task in tasks {
         task.abort();
     }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Synapse fixture"]
+async fn archive_tag_round_trips_and_excludes_favourite() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/local/integration");
+    let fixture: Fixture = checked(
+        serde_json::from_slice(&checked(
+            tokio::fs::read(root.join("fixture.json")).await,
+            "fixture",
+        )),
+        "parse fixture",
+    );
+    assert!(fixture.homeserver == "https://127.0.0.1:18448");
+    let cert = checked(
+        Certificate::from_pem(&checked(
+            tokio::fs::read(root.join("ca.crt")).await,
+            "test CA",
+        )),
+        "parse CA",
+    );
+    let run = root.join(format!("archive-{}", Uuid::new_v4()));
+    // Two devices of one user: Twayblade changes the tag, the other stands in
+    // for Element and must see the same standard tag.
+    let mut accounts = Vec::new();
+    for store in ["twayblade", "other"] {
+        let client = test_client(&run, store, &Uuid::new_v4().to_string(), &cert).await;
+        checked(
+            client
+                .matrix_auth()
+                .login_username("alice", &fixture.alice)
+                .await,
+            "isolated login",
+        );
+        accounts.push(Account::new(
+            client,
+            run.join(store),
+            secrets::SessionStore::new("twayblade.integration.unused"),
+            Arc::new(Mutex::new(())),
+        ));
+    }
+    let (app, other) = (&accounts[0], &accounts[1]);
+    let (updates_tx, mut updates_rx) = tokio::sync::watch::channel(None);
+    let stream_account = app.clone();
+    let app_sync = tokio::spawn(async move {
+        let stream = stream_account.room_updates();
+        tokio::pin!(stream);
+        while let Some(snapshot) = stream.next().await {
+            updates_tx.send_replace(Some(snapshot));
+        }
+    });
+    let other_sync = sync(other);
+    let room = checked(
+        app.client
+            .create_room(create_room::v3::Request::new())
+            .await,
+        "room",
+    );
+    let id = room.room_id().to_owned();
+    wait_for_room(other, &id).await;
+    // Wait until the app's own room list projects (favourite, archived).
+    let mut projected = async |stage: &'static str, want: (bool, bool)| {
+        checked(
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if updates_rx
+                        .borrow_and_update()
+                        .as_ref()
+                        .is_some_and(|snapshot| {
+                            snapshot
+                                .rooms
+                                .iter()
+                                .any(|r| r.id == id.as_str() && (r.favourite, r.archived) == want)
+                        })
+                    {
+                        return;
+                    }
+                    checked(updates_rx.changed().await, "room list update");
+                }
+            })
+            .await,
+            stage,
+        )
+    };
+    let seen_by_other = async |stage: &'static str, want: (bool, bool)| {
+        checked(
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let tags = other
+                        .client
+                        .get_room(&id)
+                        .map(|room| (room.is_favourite(), room.is_low_priority()));
+                    if tags == Some(want) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await,
+            stage,
+        )
+    };
+    checked(app.set_favourite(id.as_str(), true).await, "favourite");
+    projected("favourite projected", (true, false)).await;
+    seen_by_other("favourite synced", (true, false)).await;
+    checked(app.set_archived(id.as_str(), true).await, "archive");
+    projected("archive projected, favourite cleared", (false, true)).await;
+    seen_by_other("archive synced as m.lowpriority", (false, true)).await;
+    let tags = checked(
+        other.client.get_room(&id).expect("other room").tags().await,
+        "read tags",
+    )
+    .unwrap_or_default();
+    let names: Vec<String> = tags.keys().map(|tag| tag.to_string()).collect();
+    assert_eq!(names, ["m.lowpriority"], "only the standard tag is stored");
+    checked(app.set_archived(id.as_str(), false).await, "restore");
+    projected("restore projected", (false, false)).await;
+    seen_by_other("restore synced", (false, false)).await;
+    // Favouriting an archived room moves it out of the Archive.
+    checked(app.set_archived(id.as_str(), true).await, "archive again");
+    projected("archived again", (false, true)).await;
+    checked(
+        app.set_favourite(id.as_str(), true).await,
+        "favourite archived",
+    );
+    projected("favourite clears archive", (true, false)).await;
+    seen_by_other("favourite clears archive for other clients", (true, false)).await;
+    app_sync.abort();
+    other_sync.abort();
 }

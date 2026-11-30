@@ -11,6 +11,7 @@ use crate::auth::Account;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoomSummary {
+    pub channel_kind: crate::channels::ChannelKind,
     pub id: String,
     pub name: String,
     pub unread: u64,
@@ -22,7 +23,7 @@ pub struct RoomSummary {
     pub direct: bool,
     pub partner: Option<String>,
     pub presence: Option<crate::presence::Presence>,
-    /// `mxc://` avatar, if the room has one.
+    /// `mxc://` room avatar, or the other participant's cached photo for a DM.
     pub avatar: Option<String>,
     /// Highlight (mention/keyword) count, shown as an accent badge.
     pub mentions: u64,
@@ -30,6 +31,9 @@ pub struct RoomSummary {
     pub public: bool,
     /// Tagged `m.favourite` (syncs across Matrix clients).
     pub favourite: bool,
+    /// Archived: tagged `m.lowpriority`, which Element shows as Low priority.
+    /// Exclusive with `favourite`; the SDK removes the other tag.
+    pub archived: bool,
     pub pinned: usize,
     /// Server-provided activity ordering (sliding sync `bump_stamp`).
     pub recency: u64,
@@ -60,9 +64,37 @@ pub enum SyncStatus {
     Stopped,
 }
 
+/// A direct chat usually has no picture of its own; show the other person's,
+/// as Element does. Heroes carry that avatar without a member-list fetch.
+fn direct_partner_avatar(room: &Room) -> Option<String> {
+    if room.direct_targets_length() == 0 {
+        return None;
+    }
+    let info = room.clone_info();
+    let heroes = info.heroes();
+    let targets = room.direct_targets();
+    let mut others = heroes
+        .iter()
+        .filter(|hero| hero.user_id.as_str() != room.own_user_id().as_str());
+    others
+        .clone()
+        .find(|hero| {
+            targets
+                .iter()
+                .any(|target| target.as_str() == hero.user_id.as_str())
+        })
+        .or_else(|| {
+            let hero = others.next()?;
+            others.next().is_none().then_some(hero)
+        })
+        .and_then(|hero| hero.avatar_url.as_ref())
+        .map(|url| url.to_string())
+}
+
 // Project only changed SDK entries; the service owns membership, recency and sorting.
 fn summary(room: Room) -> RoomSummary {
     RoomSummary {
+        channel_kind: crate::channels::ChannelKind::of(&room),
         recency: room.recency_stamp().map(u64::from).unwrap_or(0),
         id: room.room_id().to_string(),
         name: room
@@ -87,14 +119,40 @@ fn summary(room: Room) -> RoomSummary {
             (targets.len() == 1).then(|| targets.into_iter().next().unwrap().to_string())
         },
         presence: None,
-        avatar: room.avatar_url().map(|url| url.to_string()),
+        avatar: room
+            .avatar_url()
+            .map(|url| url.to_string())
+            .or_else(|| direct_partner_avatar(&room)),
         mentions: room.unread_notification_counts().highlight_count,
         public: room.is_public().unwrap_or(false),
         favourite: room.is_favourite(),
+        archived: room.is_low_priority(),
         pinned: room.pinned_event_ids().map_or(0, |ids| ids.len()),
         // Not read from room state yet; see the field's contract.
         info_channel: false,
     }
+}
+
+/// Room avatars take precedence. Only use a participant photo for an
+/// unambiguous one-person DM; group chats must not borrow an arbitrary face.
+fn participant_avatar(
+    partner: Option<&str>,
+    own_user: &str,
+    heroes: &[matrix_sdk::RoomHeroWithProfile],
+) -> Option<String> {
+    let mut others = heroes
+        .iter()
+        .filter(|hero| hero.user_id.as_str() != own_user);
+    let hero = if let Some(partner) = partner {
+        others.find(|hero| hero.user_id.as_str() == partner)?
+    } else {
+        let hero = others.next()?;
+        if others.next().is_some() {
+            return None;
+        }
+        hero
+    };
+    hero.avatar_url.as_ref().map(ToString::to_string)
 }
 
 // Dropping the UI subscription must stop both room and encryption sync tasks.
@@ -240,6 +298,16 @@ impl Account {
                 let mut current = snapshot(&rooms, status);
                 current.notifications = rule_snapshot.clone();
                 for room in &mut current.rooms {
+                    if room.direct && room.avatar.is_none()
+                        && let Ok(id) = RoomId::parse(&room.id)
+                        && let Some(sdk_room) = account.client.get_room(&id) {
+                        // In our SDK configuration heroes() reads cached sync
+                        // data, without issuing profile requests per sidebar row.
+                        room.avatar = participant_avatar(
+                            room.partner.as_deref(), sdk_room.own_user_id().as_str(),
+                            &sdk_room.heroes().await,
+                        );
+                    }
                     room.muted = rule_snapshot.room_mode(&room.id) == crate::notifications::RoomMode::Mute;
                     if room.muted { room.unread = 0; }
                 }
@@ -253,7 +321,10 @@ impl Account {
                         let changed = match change {
                             Ok(change) => Some(change.iter_all_room_ids().map(|id| id.to_string()).collect::<std::collections::HashSet<_>>()),
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => None,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                tracing::warn!(name: "room_stream_end_room_updates_closed", rooms = rooms.len());
+                                break;
+                            }
                         };
                         // Entry identities/order may be unchanged while SDK
                         // unread/profile state changes behind their handles.
@@ -266,46 +337,84 @@ impl Account {
                         }
                     }
                     _ = session_state.changed() => {
-                        if *session_state.borrow_and_update() != crate::auth::SessionState::Active {
+                        let now = *session_state.borrow_and_update();
+                        match now {
+                            crate::auth::SessionState::Active => tracing::info!(name: "session_state_active", active = true),
+                            crate::auth::SessionState::SoftLoggedOut => tracing::warn!(name: "session_state_soft_logged_out", active = false),
+                            crate::auth::SessionState::HardLoggedOut => tracing::warn!(name: "session_state_hard_logged_out", active = false),
+                        }
+                        if now != crate::auth::SessionState::Active {
                             service.stop().await;
                             yield snapshot(&rooms, SyncStatus::Stopped);
+                            tracing::warn!(name: "room_stream_end_session_inactive", rooms = rooms.len());
                             break;
                         }
                     }
                     result = selection.changed() => {
-                        if result.is_err() { break; }
+                        if result.is_err() {
+                            tracing::warn!(name: "room_stream_end_selection_closed", rooms = rooms.len());
+                            break;
+                        }
                         let selected = selection.borrow_and_update().clone();
                         let mut subscriptions = requested.borrow().clone(); subscriptions.extend(selected);
                         let ids: Vec<_> = subscriptions.iter().map(|id| id.as_ref()).collect();
                         service.room_list_service().set_room_subscriptions(&ids).await;
                     }
                     change = requested.changed() => {
-                        if change.is_err() { break; }
+                        if change.is_err() {
+                            tracing::warn!(name: "room_stream_end_subscriptions_closed", rooms = rooms.len());
+                            break;
+                        }
                         let mut subscriptions = requested.borrow_and_update().clone(); subscriptions.extend(selection.borrow().clone());
                         let ids: Vec<_> = subscriptions.iter().map(|id| id.as_ref()).collect();
                         service.room_list_service().set_room_subscriptions(&ids).await;
                     }
                     next = state.next() => {
                         status = match next {
-                            Some(State::Running) => { failures = 0; restart = None; SyncStatus::Connected }
-                            Some(State::Offline) => SyncStatus::Offline,
-                            Some(State::Error(_) | State::Idle | State::Terminated) => {
+                            Some(State::Running) => {
+                                tracing::info!(name: "sync_state_running", failures, rooms = rooms.len());
+                                failures = 0; restart = None;
+                                // Back online: let the send queue resume whatever was
+                                // queued while offline (it disables itself on errors).
+                                account.client.send_queue().set_enabled(true).await;
+                                SyncStatus::Connected
+                            }
+                            Some(State::Offline) => {
+                                tracing::info!(name: "sync_state_offline", failures, rooms = rooms.len());
+                                SyncStatus::Offline
+                            }
+                            Some(state @ (State::Error(_) | State::Idle | State::Terminated)) => {
                                 if restart.is_none() {
-                                    restart = Some(Box::pin(tokio::time::sleep(restart_delay(failures))));
+                                    let delay = restart_delay(failures);
+                                    let (failures_now, delay_ms, rooms_now) = (failures, delay.as_millis() as u64, rooms.len());
+                                    // Only the variant is logged (as the event name): SDK error text can carry server bodies.
+                                    match state {
+                                        State::Error(_) => tracing::warn!(name: "sync_restart_scheduled_error", failures = failures_now, delay_ms, rooms = rooms_now),
+                                        State::Idle => tracing::warn!(name: "sync_restart_scheduled_idle", failures = failures_now, delay_ms, rooms = rooms_now),
+                                        _ => tracing::warn!(name: "sync_restart_scheduled_terminated", failures = failures_now, delay_ms, rooms = rooms_now),
+                                    }
+                                    restart = Some(Box::pin(tokio::time::sleep(delay)));
                                     failures = failures.saturating_add(1);
                                 }
                                 SyncStatus::Offline
                             }
-                            None => break,
+                            None => {
+                                tracing::warn!(name: "room_stream_end_sync_state_closed", rooms = rooms.len());
+                                break;
+                            }
                         };
                     }
                     _ = async { match &mut restart { Some(sleep) => sleep.as_mut().await, None => std::future::pending().await } } => {
                         restart = None;
                         status = SyncStatus::Connecting;
+                        tracing::info!(name: "sync_restart", failures, rooms = rooms.len());
                         service.start().await;
                     }
                     next = changes.next() => {
-                        let Some(diffs) = next else { break; };
+                        let Some(diffs) = next else {
+                            tracing::warn!(name: "room_stream_end_room_list_closed", rooms = rooms.len());
+                            break;
+                        };
                         for diff in diffs { diff.map(|entry| summary(entry.into_inner())).apply(&mut rooms); }
                     }
 
@@ -331,6 +440,27 @@ impl Account {
             .await
             .map_err(|_| RoomError::Tag)
     }
+    /// Archive (tag `m.lowpriority`) or restore a room; archiving clears
+    /// `m.favourite`. The room list updates through sync.
+    pub async fn set_archived(&self, room_id: &str, archived: bool) -> Result<(), RoomError> {
+        let room = matrix_sdk::ruma::RoomId::parse(room_id)
+            .ok()
+            .and_then(|id| self.client.get_room(&id))
+            .ok_or(RoomError::Unavailable)?;
+        room.set_is_low_priority(archived, None)
+            .await
+            .map_err(|_| RoomError::Tag)
+    }
+    /// Set or clear the manual unread marker (`m.marked_unread`).
+    pub async fn set_unread(&self, room_id: &str, unread: bool) -> Result<(), RoomError> {
+        let room = matrix_sdk::ruma::RoomId::parse(room_id)
+            .ok()
+            .and_then(|id| self.client.get_room(&id))
+            .ok_or(RoomError::Unavailable)?;
+        room.set_unread_flag(unread)
+            .await
+            .map_err(|_| RoomError::Tag)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -339,12 +469,51 @@ pub enum RoomError {
     Unavailable,
     #[error("room_tag_failed")]
     Tag,
+    #[error("room_receipt_failed")]
+    Receipt,
 }
 
 #[cfg(test)]
 mod restart_tests {
-    use super::restart_delay;
+    use super::{participant_avatar, restart_delay};
     use std::time::Duration;
+
+    fn hero(user: &str, avatar: Option<&str>) -> matrix_sdk::RoomHeroWithProfile {
+        matrix_sdk::RoomHeroWithProfile {
+            user_id: matrix_sdk::ruma::UserId::parse(user).unwrap(),
+            display_name: None,
+            avatar_url: avatar.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn dm_avatar_uses_the_partner_and_never_own_or_ambiguous_photos() {
+        let own = "@me:example.org";
+        let partner = "@other:example.org";
+        let photo = "mxc://example.org/partner";
+        let mut heroes = vec![
+            hero(own, Some("mxc://example.org/own")),
+            hero(partner, Some(photo)),
+        ];
+        assert_eq!(
+            participant_avatar(Some(partner), own, &heroes).as_deref(),
+            Some(photo)
+        );
+        assert_eq!(
+            participant_avatar(None, own, &heroes).as_deref(),
+            Some(photo)
+        );
+        heroes.push(hero("@third:example.org", Some("mxc://example.org/third")));
+        assert!(participant_avatar(None, own, &heroes).is_none());
+        assert_eq!(
+            participant_avatar(Some(partner), own, &heroes).as_deref(),
+            Some(photo)
+        );
+        assert!(participant_avatar(Some("@absent:example.org"), own, &heroes).is_none());
+        assert!(participant_avatar(None, own, &[hero(own, Some(photo))]).is_none());
+        assert!(participant_avatar(Some(partner), own, &[hero(partner, None)]).is_none());
+    }
+
     #[test]
     fn sync_restart_backs_off_exponentially_and_caps() {
         let delays: Vec<_> = (0..9).map(restart_delay).collect();

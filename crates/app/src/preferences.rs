@@ -9,13 +9,40 @@ use std::{
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 65536;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct Preferences {
     pub version: u32,
+    #[serde(deserialize_with = "section")]
     pub appearance: Appearance,
+    #[serde(deserialize_with = "section")]
     pub chat: Chat,
+    #[serde(deserialize_with = "section")]
     pub notifications: DeviceNotifications,
+    #[serde(deserialize_with = "section")]
+    pub updates: twayblade_platform::updates::Preferences,
+    #[serde(deserialize_with = "section")]
+    pub calls: Calls,
+    #[serde(deserialize_with = "section")]
     pub sidebar: Sidebar,
+}
+/// A section this build cannot read (a value from another build, such as a
+/// theme it does not have) falls back to its defaults on its own instead of
+/// resetting every preference. Unknown fields are ignored for the same reason:
+/// development and release builds share this file.
+fn section<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(T::deserialize(value).unwrap_or_default())
+}
+/// Call view choices that carry over between calls.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Calls {
+    /// Show whoever is talking, once they have spoken for about a second.
+    pub follow_speaker: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -24,6 +51,8 @@ impl Default for Preferences {
             appearance: Default::default(),
             chat: Default::default(),
             notifications: Default::default(),
+            updates: Default::default(),
+            calls: Default::default(),
             sidebar: Default::default(),
         }
     }
@@ -31,14 +60,14 @@ impl Default for Preferences {
 
 /// Sidebar hints. Personal room orders are not stored here: they name rooms.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct Sidebar {
     /// "Don't Show Again" on the tip about arranging rooms just for yourself.
     pub reorder_tip_dismissed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct DeviceNotifications {
     pub enabled: bool,
     pub sound: bool,
@@ -47,8 +76,9 @@ pub(super) struct DeviceNotifications {
 }
 impl Default for DeviceNotifications {
     fn default() -> Self {
+        // On, so the system asks for permission once an account opens.
         Self {
-            enabled: false,
+            enabled: true,
             sound: true,
             preview: true,
             badge: true,
@@ -68,10 +98,19 @@ pub(super) enum Scheme {
     Gruvbox,
     Nord,
     Catppuccin,
+    Discord,
+    Dracula,
+    TokyoNight,
+    OneDark,
+    Monokai,
+    Everforest,
+    RosePine,
+    Kanagawa,
+    Tomorrow,
     Custom,
 }
 impl Scheme {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 18] = [
         Self::System,
         Self::Light,
         Self::Dark,
@@ -79,9 +118,22 @@ impl Scheme {
         Self::Nord,
         Self::Gruvbox,
         Self::Solarized,
+        Self::Discord,
+        Self::Dracula,
+        Self::TokyoNight,
+        Self::OneDark,
+        Self::Monokai,
+        Self::Everforest,
+        Self::RosePine,
+        Self::Kanagawa,
+        Self::Tomorrow,
         Self::HighContrast,
         Self::Custom,
     ];
+    /// Schemes that exist only in a dark palette ignore the Light variant.
+    pub fn dark_only(self) -> bool {
+        matches!(self, Self::Dracula | Self::Monokai)
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::System => "system",
@@ -91,6 +143,15 @@ impl Scheme {
             Self::Nord => "nord",
             Self::Gruvbox => "gruvbox",
             Self::Solarized => "solarized",
+            Self::Discord => "discord",
+            Self::Dracula => "dracula",
+            Self::TokyoNight => "tokyo-night",
+            Self::OneDark => "one-dark",
+            Self::Monokai => "monokai",
+            Self::Everforest => "everforest",
+            Self::RosePine => "rose-pine",
+            Self::Kanagawa => "kanagawa",
+            Self::Tomorrow => "tomorrow",
             Self::HighContrast => "high-contrast",
             Self::Custom => "custom",
         }
@@ -164,7 +225,7 @@ pub(super) enum Variant {
     Dark,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct Appearance {
     pub scheme: Scheme,
     pub variant: Variant,
@@ -177,6 +238,10 @@ pub(super) struct Appearance {
     /// Spacing of sidebar rows, section headers and menus.
     pub sidebar_density: SidebarDensity,
     pub custom_theme: Option<CustomTheme>,
+    /// A line with the latest message under each conversation in the sidebar.
+    pub room_previews: bool,
+    /// Back and Forward buttons in the title bar.
+    pub navigation_arrows: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,6 +258,14 @@ impl SidebarDensity {
             Self::Compact => 26.,
             Self::Regular => 30.,
             Self::Comfortable => 34.,
+        }
+    }
+    /// Row height with a message preview line under the name.
+    pub fn preview_row(self) -> f32 {
+        match self {
+            Self::Compact => 40.,
+            Self::Regular => 46.,
+            Self::Comfortable => 52.,
         }
     }
     /// Extra space above each sidebar section.
@@ -217,6 +290,8 @@ impl Default for Appearance {
             code_font: None,
             sidebar_density: SidebarDensity::Regular,
             custom_theme: None,
+            room_previews: true,
+            navigation_arrows: true,
         }
     }
 }
@@ -249,23 +324,88 @@ pub(super) enum Timestamps {
     OnHover,
     Always,
 }
+/// When images in conversations download on their own (#174).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AutoDownload {
+    Always,
+    /// Not on metered connections or in Low Data Mode.
+    #[default]
+    Unmetered,
+    Never,
+}
+impl AutoDownload {
+    pub const ALL: [Self; 3] = [Self::Always, Self::Unmetered, Self::Never];
+    /// Whether images may download now, given the connection's metering.
+    pub fn allows(self, metered: Option<bool>) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Unmetered => metered != Some(true),
+            Self::Never => false,
+        }
+    }
+}
+/// How much media may be kept on this device (#174).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MediaCache {
+    Off,
+    Mb250,
+    #[default]
+    Mb500,
+    Gb1,
+    Gb2,
+    Gb5,
+}
+impl MediaCache {
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Mb250,
+        Self::Mb500,
+        Self::Gb1,
+        Self::Gb2,
+        Self::Gb5,
+    ];
+    /// The limit in bytes; `None` keeps media in memory only.
+    pub fn bytes(self) -> Option<u64> {
+        const MB: u64 = 1024 * 1024;
+        match self {
+            Self::Off => None,
+            Self::Mb250 => Some(250 * MB),
+            Self::Mb500 => Some(500 * MB),
+            Self::Gb1 => Some(1024 * MB),
+            Self::Gb2 => Some(2048 * MB),
+            Self::Gb5 => Some(5120 * MB),
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct Chat {
     pub preview_size: twayblade_core::conversation::PreviewSize,
+    pub auto_download: AutoDownload,
+    pub media_cache: MediaCache,
     pub style: ChatStyle,
     pub density: Density,
     pub avatars: bool,
     pub timestamps: Timestamps,
+    /// Preview links under messages; the homeserver fetches the page.
+    pub link_previews: bool,
+    /// Also in encrypted rooms, which reveals their links to the homeserver.
+    pub link_previews_encrypted: bool,
 }
 impl Default for Chat {
     fn default() -> Self {
         Self {
             preview_size: Default::default(),
+            auto_download: Default::default(),
+            media_cache: Default::default(),
             style: Default::default(),
             density: Default::default(),
             avatars: true,
             timestamps: Default::default(),
+            link_previews: true,
+            link_previews_encrypted: false,
         }
     }
 }
@@ -326,6 +466,19 @@ impl Preferences {
 mod tests {
     use super::*;
     #[test]
+    fn auto_download_follows_metering_and_cache_limits_are_ordered() {
+        assert!(AutoDownload::Always.allows(Some(true)));
+        assert!(AutoDownload::Unmetered.allows(Some(false)));
+        // Unknown metering counts as unmetered.
+        assert!(AutoDownload::Unmetered.allows(None));
+        assert!(!AutoDownload::Unmetered.allows(Some(true)));
+        assert!(!AutoDownload::Never.allows(Some(false)));
+        assert_eq!(MediaCache::Off.bytes(), None);
+        let limits: Vec<u64> = MediaCache::ALL.iter().filter_map(|c| c.bytes()).collect();
+        assert!(limits.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(MediaCache::default().bytes(), Some(500 * 1024 * 1024));
+    }
+    #[test]
     fn defaults_atomic_round_trip_and_invalid_backup() {
         let dir = std::env::temp_dir().join(format!("matrix-preferences-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -341,9 +494,11 @@ mod tests {
         custom.notifications.preview = false;
         custom.notifications.sound = false;
         custom.notifications.badge = false;
+        custom.updates.enabled = false;
+        custom.updates.channel = twayblade_platform::updates::Channel::Prerelease;
         custom.save(&path).unwrap();
         assert_eq!(Preferences::load(&path).unwrap(), custom);
-        for invalid in ["corrupt", "{\"version\":999}", "{\"unknown\":true}"] {
+        for invalid in ["corrupt", "{\"version\":999}"] {
             fs::write(&path, invalid).unwrap();
             assert_eq!(Preferences::load(&path).unwrap(), Preferences::default());
             assert_eq!(
@@ -353,6 +508,22 @@ mod tests {
         }
         fs::write(&path, "{}").unwrap();
         assert_eq!(Preferences::load(&path).unwrap(), Preferences::default());
+        // Another build's file: unknown fields and an unreadable section
+        // must not reset the sections this build can read.
+        fs::remove_file(path.with_extension("json.bak")).unwrap();
+        fs::write(
+            &path,
+            r#"{"version":1,"unknown":true,
+                "appearance":{"scheme":"not-a-theme","scale":150},
+                "chat":{"style":"irc","later":1},
+                "notifications":{"enabled":false,"sound":false}}"#,
+        )
+        .unwrap();
+        let loaded = Preferences::load(&path).unwrap();
+        assert_eq!(loaded.appearance, Appearance::default());
+        assert_eq!(loaded.chat.style, ChatStyle::Irc);
+        assert!(!loaded.notifications.enabled && !loaded.notifications.sound);
+        assert!(!path.with_extension("json.bak").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }
