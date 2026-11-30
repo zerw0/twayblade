@@ -76,7 +76,9 @@ impl MatrixApp {
             )
             .into_any_element()
         } else {
-            Icon::new(if room.public {
+            Icon::new(if room.info_channel {
+                IconName::ScrollText
+            } else if room.public {
                 IconName::Hash
             } else {
                 IconName::Lock
@@ -234,6 +236,8 @@ impl MatrixApp {
             div().flex_1().min_h_0().into_any_element()
         } else if self.groups.is_empty() && load != RoomLoad::Ready {
             self.room_load_error(load, cx)
+        } else if self.groups.is_empty() && room.info_channel {
+            self.blocks_empty(&room, cx)
         } else if voice_channel || self.groups.is_empty() {
             v_flex()
                 .flex_1()
@@ -260,9 +264,16 @@ impl MatrixApp {
                 .into_any_element()
         } else {
             let weak = cx.weak_entity();
+            let blocks = room.info_channel;
             MessageScroller::new("messages", self.scroller.clone(), move |ix, _, cx| {
-                weak.update(cx, |this, cx| this.message_group(ix, cx))
-                    .unwrap_or_else(|_| div().into_any_element())
+                weak.update(cx, |this, cx| {
+                    if blocks {
+                        this.block_group(ix, cx)
+                    } else {
+                        this.message_group(ix, cx)
+                    }
+                })
+                .unwrap_or_else(|_| div().into_any_element())
             })
             .flex_1()
             .min_h_0()
@@ -307,7 +318,10 @@ impl MatrixApp {
                 .text_color(muted)
                 .child(text)
         };
-        let composer =
+        // Information channels have no message field, only the way to add a block.
+        let composer = if room.info_channel {
+            self.blocks_footer(&room, notices, cx)
+        } else {
             v_flex()
                 .px(px(20.))
                 .pt(px(2.))
@@ -548,7 +562,10 @@ impl MatrixApp {
                             ),
                     ),
             )
-                });
+                })
+                .into_any_element()
+        };
+        let info_channel = room.info_channel;
 
         v_flex()
             .flex_1()
@@ -563,17 +580,21 @@ impl MatrixApp {
             })
             .child(body)
             .when(!voice_channel, |view| view.child(composer))
-            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if this
-                    .navigation
-                    .selected_room
-                    .as_ref()
-                    .is_some_and(|room| this.is_voice_channel(room))
-                {
-                    return;
-                }
-                this.add_attachments(false, paths.0.iter().cloned(), window, cx);
-            }))
+            .on_drop::<ExternalPaths>(cx.listener(
+                move |this, paths: &ExternalPaths, window, cx| {
+                    // No composer to stage files for in a voice or information channel.
+                    if info_channel
+                        || this
+                            .navigation
+                            .selected_room
+                            .as_ref()
+                            .is_some_and(|room| this.is_voice_channel(room))
+                    {
+                        return;
+                    }
+                    this.add_attachments(false, paths.0.iter().cloned(), window, cx);
+                },
+            ))
             .into_any_element()
     }
 

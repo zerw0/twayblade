@@ -22,6 +22,8 @@ pub(super) struct Preferences {
     pub updates: twayblade_platform::updates::Preferences,
     #[serde(deserialize_with = "section")]
     pub calls: Calls,
+    #[serde(deserialize_with = "section")]
+    pub sidebar: Sidebar,
 }
 /// A section this build cannot read (a value from another build, such as a
 /// theme it does not have) falls back to its defaults on its own instead of
@@ -51,8 +53,17 @@ impl Default for Preferences {
             notifications: Default::default(),
             updates: Default::default(),
             calls: Default::default(),
+            sidebar: Default::default(),
         }
     }
+}
+
+/// Sidebar hints. Personal room orders are not stored here: they name rooms.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Sidebar {
+    /// "Don't Show Again" on the tip about arranging rooms just for yourself.
+    pub reorder_tip_dismissed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

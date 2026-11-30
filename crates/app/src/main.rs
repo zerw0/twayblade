@@ -350,6 +350,9 @@ fn main() {
                         if args.iter().any(|arg| arg == "--preview-no-message-preview") { view.preferences.notifications.preview = false; } }
                     if let Some(flag) = args.iter().find(|arg| arg.starts_with("--preview-call") || *arg == "--preview-incoming") { view.preview_call(flag); }
                     if args.iter().any(|arg| arg == "--preview-thread") { view.open_thread("sample-0".into(), window, cx); }
+                    // Information channels (#175): the sample "Rules & info" room, and its block editor.
+                    if args.iter().any(|arg| arg == "--preview-info-channel" || arg == "--preview-block-editor") { view.select_room("rules".into(), window, cx); }
+                    if args.iter().any(|arg| arg == "--preview-block-editor") { view.open_block_editor("rules".into(), window, cx); }
                     if args.iter().any(|arg| arg == "--preview-details") {
                         view.details_open = true;
                         if !model::showcase() && let Some(room) = view.snapshot.rooms.iter_mut().find(|room| room.id == view.snapshot.selected_room) { room.encrypted = false; }

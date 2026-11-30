@@ -5289,3 +5289,76 @@ fn clicking_a_mention_opens_the_profile(cx: &mut TestAppContext) {
         assert_eq!(profile.as_deref(), Some("@hd:voltized.de"));
     });
 }
+
+#[gpui_kit::test]
+fn reorder_mode_waits_for_a_held_key_and_skips_shortcuts(cx: &mut TestAppContext) {
+    // The banner and drag mode follow `local_reorder_active`; ⌘ shortcuts
+    // must never turn it on (on macOS the reorder key is ⌘).
+    use gpui_kit::{
+        Capslock, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, PlatformInput,
+    };
+    let (window, app) = preview_window(cx);
+    let held = if cfg!(target_os = "macos") {
+        Modifiers {
+            platform: true,
+            ..Default::default()
+        }
+    } else {
+        Modifiers {
+            control: true,
+            ..Default::default()
+        }
+    };
+    let modifiers =
+        |window: &mut gpui_kit::Window, modifiers: Modifiers, cx: &mut gpui_kit::App| {
+            window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers,
+                    capslock: Capslock::default(),
+                }),
+                cx,
+            );
+        };
+    let active = |cx: &mut TestAppContext| cx.update(|cx| app.read(cx).local_reorder_active());
+    cx.update(|cx| app.update(cx, |app, _| app.sidebar_hovered = true));
+    // Held on its own: reorder mode starts after the hold, not at once.
+    cx.update_window(window, |_, window, cx| {
+        app.read(cx).focus.clone().focus(window, cx);
+        window.render_frame(cx);
+        modifiers(window, held, cx);
+    })
+    .expect("hold");
+    assert!(!active(cx));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    assert!(active(cx));
+    // Released: off again.
+    cx.update_window(window, |_, window, cx| {
+        modifiers(window, Modifiers::default(), cx)
+    })
+    .expect("release");
+    assert!(!active(cx));
+    // A shortcut (the key plus another key) never turns it on.
+    cx.update_window(window, |_, window, cx| {
+        modifiers(window, held, cx);
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        };
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke::parse(shortcut).expect("keystroke"),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+    })
+    .expect("shortcut");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    assert!(!active(cx));
+}
