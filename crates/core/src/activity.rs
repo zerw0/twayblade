@@ -14,7 +14,8 @@ pub enum PreviewBody {
     Image,
     Video,
     Audio,
-    File,
+    /// The attachment's file name, one bounded line; empty when it has none.
+    File(String),
     Location,
     Sticker,
     Poll,
@@ -36,13 +37,18 @@ pub struct RoomPreview {
 const PREVIEW_CHARS: usize = 160;
 
 fn text(body: &str) -> PreviewBody {
-    // One line: the first non-empty line, trimmed.
-    let line = body
-        .lines()
+    PreviewBody::Text(one_line(body))
+}
+
+/// The first non-empty line, trimmed and bounded.
+fn one_line(body: &str) -> String {
+    body.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    PreviewBody::Text(line.chars().take(PREVIEW_CHARS).collect())
+        .unwrap_or_default()
+        .chars()
+        .take(PREVIEW_CHARS)
+        .collect()
 }
 
 /// Maps an SDK timeline item to a preview, or None for content the popover
@@ -57,7 +63,7 @@ pub(crate) fn preview_body(content: &TimelineItemContent) -> Option<PreviewBody>
             MessageType::Image(_) => PreviewBody::Image,
             MessageType::Video(_) => PreviewBody::Video,
             MessageType::Audio(_) => PreviewBody::Audio,
-            MessageType::File(_) => PreviewBody::File,
+            MessageType::File(file) => PreviewBody::File(one_line(file.filename())),
             MessageType::Location(_) => PreviewBody::Location,
             _ => text(message.body()),
         },
@@ -171,7 +177,7 @@ async fn latest_event_id(room: &matrix_sdk::Room) -> Option<OwnedEventId> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PREVIEW_CHARS, PreviewBody, text};
+    use super::{PREVIEW_CHARS, PreviewBody, one_line, text};
 
     #[test]
     fn previews_keep_one_bounded_line() {
@@ -185,5 +191,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(kept.chars().count(), PREVIEW_CHARS);
+        // File names use the same bound, so a crafted name stays one line.
+        assert_eq!(one_line("report.pdf\nsecond"), "report.pdf");
     }
 }

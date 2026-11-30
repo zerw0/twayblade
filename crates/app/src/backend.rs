@@ -422,7 +422,8 @@ pub(super) enum SecurityAction {
     SignOutBrowser(String),
     Recover(Zeroizing<String>),
     Reset,
-    Request(String),
+    /// Send a request to all of this account's other devices.
+    VerifySelf,
     VerifyUser(String),
     Accept,
     Confirm,
@@ -1159,7 +1160,7 @@ impl Backend {
                 SignOutBrowser(device) => return security.device_management_url(device).await.map(SecurityOutcome::BrowserUrl),
                 Recover(key) => security.recover(key).await?,
                 Reset => return security.reset_recovery().await.map(SecurityOutcome::RecoveryKey),
-                Request(device) => security.request_verification(device).await?,
+                VerifySelf => security.request_self_verification().await?,
                 VerifyUser(user) => security.request_user_verification(user).await?,
                 Accept => security.accept_verification().await?,
                 Confirm => security.confirm_verification().await?,

@@ -257,14 +257,18 @@ fn main() {
                     if args.iter().any(|arg| arg == "--preview-soft-logout") {
                         view.snapshot.session_state = twayblade_core::auth::SessionState::SoftLoggedOut;
                     }
-                    if args.iter().any(|arg| arg == "--preview-verify" || arg == "--preview-recovery") {
+                    if args.iter().any(|arg| arg == "--preview-verify" || arg == "--preview-verify-start" || arg == "--preview-recovery") {
                         view.security_open = true;
                         view.snapshot.security.ready = true;
                         view.snapshot.security.has_identity = true;
                         view.snapshot.security.backup_exists = true;
+                        view.snapshot.security.devices = vec![
+                            twayblade_core::security::DeviceRow { id: "SAMPLEMAC".into(), name: Some("Twayblade on this Mac".into()), verified: false, current: true },
+                            twayblade_core::security::DeviceRow { id: "SAMPLEPHONE".into(), name: Some("Sample phone".into()), verified: true, current: false },
+                        ];
                         if args.iter().any(|arg| arg == "--preview-verify") {
                             view.snapshot.security.verification = Some(twayblade_core::security::VerificationView { flow: "sample".into(), device: "Sample second device".into(), incoming: false, phase: twayblade_core::security::VerificationPhase::Emojis([("🐶", "Dog"), ("🌳", "Tree"), ("🚀", "Rocket"), ("🎸", "Guitar"), ("🍎", "Apple"), ("🔔", "Bell"), ("🦋", "Butterfly")].into_iter().map(|(symbol, name)| (symbol.into(), name.into())).collect()) });
-                        } else { view.security_restore = true; }
+                        } else if args.iter().any(|arg| arg == "--preview-recovery") { view.security_restore = true; }
                     }
                     if args.iter().any(|arg| arg == "--preview-offline") {
                         view.preview_offline();
