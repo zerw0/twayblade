@@ -92,7 +92,8 @@ pub(crate) fn preview_line(
         PreviewBody::Image => "Image",
         PreviewBody::Video => "Video",
         PreviewBody::Audio => "Audio",
-        PreviewBody::File => "File",
+        PreviewBody::File(name) if !name.is_empty() => return prefix(preview, direct, name),
+        PreviewBody::File(_) => "File",
         PreviewBody::Location => "Location",
         PreviewBody::Sticker => "Sticker",
         PreviewBody::Poll => "Poll",
@@ -674,6 +675,14 @@ mod tests {
         assert_eq!(
             preview_line(&preview(false, PreviewBody::Image), false),
             "Sam: Image"
+        );
+        assert_eq!(
+            preview_line(&preview(true, PreviewBody::File("notes.pdf".into())), false),
+            "You: notes.pdf"
+        );
+        assert_eq!(
+            preview_line(&preview(false, PreviewBody::File(String::new())), true),
+            "File"
         );
         assert_eq!(
             preview_line(&preview(false, PreviewBody::Encrypted), true),
