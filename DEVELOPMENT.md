@@ -161,6 +161,8 @@ cargo run --locked -p twayblade -- --preview-viewer
 cargo run --locked -p twayblade -- --preview-subspaces
 cargo run --locked -p twayblade -- --preview-large
 cargo run --locked -p twayblade -- --preview-verify-start
+cargo run --locked -p twayblade -- --preview-info-channel
+cargo run --locked -p twayblade -- --preview-block-editor
 ```
 
 `--preview-notification --preview-no-message-preview` shows the private “New message”
