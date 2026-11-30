@@ -174,6 +174,9 @@ impl Render for MatrixApp {
         self.notification_window_active = window.is_window_active();
         // Re-read each frame so a key released in another window doesn't stick.
         self.reorder_key = ordering::local_key(&window.modifiers());
+        if !self.reorder_key {
+            self.reorder_armed = false;
+        }
         self.notification_config();
         if self.details_open
             && self.info_tab == crate::app::InfoTab::Files
@@ -454,10 +457,24 @@ impl Render for MatrixApp {
                 let held = ordering::local_key(&event.modifiers);
                 if held != this.reorder_key {
                     this.reorder_key = held;
+                    this.reorder_armed = false;
+                    this.reorder_hold = this.reorder_hold.wrapping_add(1);
+                    if held {
+                        this.arm_reorder(cx);
+                    }
                     cx.notify();
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // A key pressed with the reorder key held is a shortcut, not a
+                // reorder: no banner until the key is released.
+                if this.reorder_key {
+                    this.reorder_hold = this.reorder_hold.wrapping_add(1);
+                    if this.reorder_armed {
+                        this.reorder_armed = false;
+                        cx.notify();
+                    }
+                }
                 if this.viewer.is_none()
                     && !this.spotlight_key(event, window, cx)
                     && !this.mention_key(&event.keystroke.key, window, cx)

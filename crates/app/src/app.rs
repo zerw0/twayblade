@@ -467,6 +467,11 @@ pub(super) struct MatrixApp {
     pub sidebar_order: crate::ui::ordering::SidebarOrder,
     /// The personal-reorder key is held, and the pointer is over the sidebar.
     pub reorder_key: bool,
+    /// The key has been held on its own long enough to mean "reorder", not
+    /// the start of a shortcut such as ⌘K. Bumping `reorder_hold` cancels a
+    /// pending arm.
+    pub reorder_armed: bool,
+    pub reorder_hold: u64,
     pub sidebar_hovered: bool,
     /// The arranging tip is expanded, or hidden for this session.
     pub reorder_tip_open: bool,
@@ -920,6 +925,8 @@ impl MatrixApp {
             block_editor: None,
             sidebar_order: Default::default(),
             reorder_key: false,
+            reorder_armed: false,
+            reorder_hold: 0,
             sidebar_hovered: false,
             reorder_tip_open: false,
             reorder_tip_hidden: false,

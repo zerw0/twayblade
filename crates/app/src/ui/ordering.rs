@@ -8,6 +8,9 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
+/// How long the reorder key must be held alone before reorder mode starts.
+const REORDER_HOLD: std::time::Duration = std::time::Duration::from_millis(350);
+
 /// The scope of the sidebar when no space is selected.
 pub(crate) const HOME: &str = "home";
 /// Sidebar sections, in their default order.
@@ -274,9 +277,25 @@ impl MatrixApp {
             .unwrap_or_else(|| HOME.to_owned())
     }
 
-    /// The personal-reorder key is held over the sidebar.
+    /// The personal-reorder key is held on its own over the sidebar.
     pub(crate) fn local_reorder_active(&self) -> bool {
-        self.reorder_key && self.sidebar_hovered
+        self.reorder_key && self.reorder_armed && self.sidebar_hovered
+    }
+
+    /// Turns reorder mode on once the key has been held alone for a moment,
+    /// so ⌘ shortcuts never flash the banner or announce it to VoiceOver.
+    pub(crate) fn arm_reorder(&mut self, cx: &mut Context<Self>) {
+        let hold = self.reorder_hold;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REORDER_HOLD).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.reorder_key && this.reorder_hold == hold {
+                    this.reorder_armed = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// A plain drag may change the shared order here: you can edit the space,
