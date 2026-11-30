@@ -322,6 +322,13 @@ impl Security {
         Ok(())
     }
 
+    /// Ask every other signed-in device of this account at once; whichever
+    /// one accepts continues the emoji comparison.
+    pub async fn request_self_verification(&self) -> Result<(), SecurityError> {
+        let own = self.client.user_id().ok_or(SecurityError::Unavailable)?;
+        self.request_user_verification(own.to_string()).await
+    }
+
     /// Verify another user's identity (SAS emoji), shown in the same flow UI.
     pub async fn request_user_verification(&self, user: String) -> Result<(), SecurityError> {
         let user = matrix_sdk::ruma::OwnedUserId::try_from(user)

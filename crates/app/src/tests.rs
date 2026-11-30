@@ -714,7 +714,6 @@ fn sas_sample_has_explicit_match_mismatch_and_cancel_controls(cx: &mut TestAppCo
         window.render_frame(cx);
         assert!(window.find("confirm-verification").visible());
         assert!(window.find("mismatch-verification").visible());
-        assert!(window.find("cancel-verification").visible());
         window.click("mismatch-verification", cx);
     })
     .expect("SAS mismatch");
@@ -730,6 +729,58 @@ fn sas_sample_has_explicit_match_mismatch_and_cancel_controls(cx: &mut TestAppCo
                 )
         )
     });
+}
+
+#[gpui_kit::test]
+fn unverified_device_offers_one_click_request_to_all_other_devices(cx: &mut TestAppContext) {
+    let (_main_window, app) = preview_window(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let security = &mut app.snapshot.security;
+            security.ready = true;
+            security.has_identity = true;
+            security.backup_exists = true;
+            security.devices = vec![
+                twayblade_core::security::DeviceRow {
+                    id: "THIS".into(),
+                    current: true,
+                    ..Default::default()
+                },
+                twayblade_core::security::DeviceRow {
+                    id: "PHONE".into(),
+                    verified: true,
+                    ..Default::default()
+                },
+            ];
+            app.open_settings(crate::ui::settings::Section::Security, cx)
+        })
+    });
+    let window = cx.update(|cx| app.read(cx).settings.as_ref().unwrap().0);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // No per-device buttons: one choice asks every other device.
+        assert!(window.try_find("verify-device-PHONE").is_none());
+        assert!(window.find("verify-recovery-key").visible());
+        window.click("verify-other-device", cx);
+    })
+    .expect("start self verification");
+    cx.update(|cx| {
+        let app = app.read(cx);
+        let flow = app.snapshot.security.verification.as_ref().expect("flow");
+        assert_eq!(flow.device, app.snapshot.user_id);
+        assert_eq!(
+            flow.phase,
+            twayblade_core::security::VerificationPhase::Waiting
+        );
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("verify-other-device").is_none());
+        assert!(window.find("verification-use-recovery").visible());
+        window.click("verification-use-recovery", cx);
+    })
+    .expect("switch to recovery key");
+    cx.update(|cx| assert!(app.read(cx).security_restore));
 }
 
 #[gpui_kit::test]

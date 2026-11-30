@@ -35,6 +35,15 @@ impl MatrixApp {
                         flow.phase = VerificationPhase::Cancelled;
                     }
                 }
+                // Sample data: walk the other-device flow without a server.
+                SecurityAction::VerifySelf => {
+                    self.snapshot.security.verification = Some(VerificationView {
+                        flow: "sample".into(),
+                        device: self.snapshot.user_id.clone(),
+                        incoming: false,
+                        phase: VerificationPhase::Waiting,
+                    });
+                }
                 _ => {}
             }
             cx.notify();
@@ -135,7 +144,13 @@ impl MatrixApp {
             .child(
                 Button::new("review-security")
                     .xsmall()
-                    .label(if incoming { "Review…" } else { "Set Up…" })
+                    .label(if incoming {
+                        "Review…"
+                    } else if !security.verified {
+                        "Verify…"
+                    } else {
+                        "Set Up…"
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.security_open = true;
                         cx.notify();
@@ -186,16 +201,7 @@ impl MatrixApp {
                     this.security_key = None; this.security_key_copied = false; cx.notify();
                 })));
         } else if self.security_restore {
-            body = body.child(div().font_weight(FontWeight::SEMIBOLD).child("Recover encrypted conversations"))
-                .child(div().text_color(muted).child("Enter your recovery key or recovery passphrase to verify this device and restore backed-up room keys."))
-                .child(div().child("Recovery key or passphrase"))
-                .child(div().w_full().child(Input::new(&self.security_input).aria_label("Recovery key or passphrase").disabled(self.busy)))
-                .child(Button::new("restore-recovery").primary().label("Recover").disabled(self.busy || self.preview).on_click(cx.listener(|this, _, window, cx| {
-                    let key = this.take_security_input(window, cx); this.perform_security(SecurityAction::Recover(key), window, cx);
-                })))
-                .child(Button::new("cancel-recovery").label("Back").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| {
-                    drop(this.take_security_input(window, cx)); this.security_restore = false; cx.notify();
-                })));
+            body = body.child(self.recovery_entry(cx));
         } else if let Some(id) = &self.security_device {
             if security.oauth_management {
                 let id = id.clone();
@@ -276,39 +282,25 @@ impl MatrixApp {
                     "Checking encryption and backup…"
                 }));
             }
-            if let Some(flow) = &security.verification {
+            // A flow in progress replaces the choices; a finished one stays
+            // as confirmation, and a cancelled one returns to the choices.
+            let flow = security
+                .verification
+                .as_ref()
+                .filter(|flow| flow.phase != VerificationPhase::Cancelled);
+            let flow_active = flow.is_some_and(|flow| flow.phase != VerificationPhase::Done);
+            if let Some(flow) = flow {
                 body = body.child(self.verification_view(flow, cx));
             }
             if security.ready {
-                body = body.child(div().font_weight(FontWeight::SEMIBOLD).child(
-                    if security.verified {
-                        "This device is verified"
-                    } else {
-                        "Verify this device"
-                    },
-                ));
-                if !security.verified {
-                    body = body.child(div().text_color(muted).child(
-                        "Compare seven emojis with another device, or use your recovery key.",
-                    ));
-                    for device in security.devices.iter().filter(|device| !device.current) {
-                        let id = device.id.clone();
-                        body = body.child(
-                            Button::new(SharedString::from(format!("verify-device-{id}")))
-                                .label(format!(
-                                    "Verify with {}",
-                                    device.name.as_deref().unwrap_or(&device.id)
-                                ))
-                                .disabled(self.busy || self.preview)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.perform_security(
-                                        SecurityAction::Request(id.clone()),
-                                        window,
-                                        cx,
-                                    )
-                                })),
-                        );
-                    }
+                if security.verified {
+                    body = body.child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("This device is verified"),
+                    );
+                } else if !flow_active {
+                    body = body.child(self.verification_choices(cx));
                 }
                 if (!security.has_identity || security.verified) && !security.backup_exists {
                     body = body.child(
@@ -321,7 +313,7 @@ impl MatrixApp {
                             })),
                     );
                 }
-                if security.backup_exists {
+                if security.verified && security.backup_exists {
                     body = body.child(
                         Button::new("enter-recovery-key")
                             .icon(gpui_kit::assets::IconName::KeyRound)
@@ -446,85 +438,352 @@ impl MatrixApp {
         body.into_any_element()
     }
 
+    /// Whether a flow verifies this account (its other devices) rather than
+    /// another person.
+    fn is_self_flow(&self, flow: &VerificationView) -> bool {
+        flow.device == self.snapshot.user_id
+    }
+
+    /// The two ways to verify this device, as one tappable list: no device
+    /// picking, the request goes to every other signed-in device.
+    fn verification_choices(&self, cx: &mut Context<Self>) -> AnyElement {
+        let security = &self.snapshot.security;
+        let muted = cx.theme().muted_foreground;
+        let others = security.devices.iter().any(|device| !device.current);
+        let cancelled = security
+            .verification
+            .as_ref()
+            .is_some_and(|flow| flow.phase == VerificationPhase::Cancelled);
+        let mut choices: Vec<AnyElement> = Vec::new();
+        if others && security.has_identity {
+            choices.push(self.choice_row(
+                "verify-other-device",
+                gpui_kit::assets::IconName::MonitorSmartphone,
+                "Use another device",
+                "Approve on a phone or computer where you’re already signed in.",
+                cx.listener(|this, _, window, cx| {
+                    this.perform_security(SecurityAction::VerifySelf, window, cx)
+                }),
+                cx,
+            ));
+        }
+        if security.backup_exists {
+            choices.push(self.choice_row(
+                "verify-recovery-key",
+                gpui_kit::assets::IconName::KeyRound,
+                "Use recovery key",
+                "Enter the recovery key or passphrase you saved.",
+                cx.listener(|this, _, window, cx| {
+                    this.security_restore = true;
+                    this.security_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .focus(window, cx);
+                    cx.notify();
+                }),
+                cx,
+            ));
+        }
+        let mut list = v_flex()
+            .id("verification-choices")
+            .w_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary.opacity(0.35));
+        for (ix, choice) in choices.into_iter().enumerate() {
+            list = list.child(
+                div()
+                    .when(ix > 0, |row| {
+                        row.border_t_1().border_color(cx.theme().border)
+                    })
+                    .child(choice),
+            );
+        }
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Verify this device"),
+            )
+            .child(div().text_color(muted).child(if cancelled {
+                "Verification didn’t finish. Choose a way to try again."
+            } else {
+                "Confirm it’s you so this device can read your encrypted messages."
+            }))
+            .child(list)
+            .into_any_element()
+    }
+
+    fn choice_row(
+        &self,
+        id: &'static str,
+        icon: gpui_kit::assets::IconName,
+        title: &'static str,
+        detail: &'static str,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        Button::new(id)
+            .ghost()
+            .w_full()
+            .h_auto()
+            .py(px(10.))
+            .px(px(12.))
+            .accessibility_label(format!("{title}. {detail}"))
+            .disabled(self.busy)
+            .on_click(on_click)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(12.))
+                    .child(Icon::new(icon).text_color(muted))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_start()
+                            .gap(px(2.))
+                            .child(div().text_color(cx.theme().foreground).child(title))
+                            .child(div().text_size(px(12.)).text_color(muted).child(detail)),
+                    )
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::ChevronRight)
+                            .xsmall()
+                            .text_color(muted),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Recovery key entry; Return submits.
+    fn recovery_entry(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let submit = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if this.busy || this.preview || this.security_input.read(cx).value().trim().is_empty() {
+                return;
+            }
+            let key = this.take_security_input(window, cx);
+            this.perform_security(SecurityAction::Recover(key), window, cx);
+        };
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Enter your recovery key"),
+            )
+            .child(div().text_color(muted).child(
+                "Use the key or passphrase you saved when you set up secure backup. This verifies the device and restores your message history.",
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "enter" {
+                            submit(this, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        Input::new(&self.security_input)
+                            .aria_label("Recovery key or passphrase")
+                            .disabled(self.busy),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("cancel-recovery")
+                            .label("Back")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                drop(this.take_security_input(window, cx));
+                                this.security_restore = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("restore-recovery")
+                            .primary()
+                            .label("Verify")
+                            .disabled(self.busy || self.preview)
+                            .on_click(cx.listener(move |this, _, window, cx| submit(this, window, cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn verification_view(&self, flow: &VerificationView, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let own = self.is_self_flow(flow);
+        let (title, detail): (String, String) = match &flow.phase {
+            VerificationPhase::Requested => (
+                if own {
+                    "Verification request from your other device".into()
+                } else {
+                    format!("{} wants to verify with you", flow.device)
+                },
+                "Accept to compare emojis on both screens.".into(),
+            ),
+            VerificationPhase::Waiting if own => (
+                "Check your other device".into(),
+                "Accept the request on any device where you’re signed in. The emojis will appear here."
+                    .into(),
+            ),
+            VerificationPhase::Waiting => (
+                format!("Waiting for {}", flow.device),
+                "They need to accept the request in their app.".into(),
+            ),
+            VerificationPhase::Emojis(_) => (
+                "Do the emojis match?".into(),
+                "Compare them with the other screen, in the same order.".into(),
+            ),
+            VerificationPhase::Confirmed => (
+                "Almost done".into(),
+                "Confirm on the other device as well.".into(),
+            ),
+            VerificationPhase::Done => (
+                if own { "Device verified".into() } else { "Verified".into() },
+                if own {
+                    "Encrypted messages appear as keys arrive.".into()
+                } else {
+                    "Messages from them are now trusted.".into()
+                },
+            ),
+            VerificationPhase::Cancelled => (
+                "Verification cancelled".into(),
+                "You can start again.".into(),
+            ),
+        };
+        let (icon, tint) = match flow.phase {
+            VerificationPhase::Done => {
+                (gpui_kit::assets::IconName::CircleCheck, cx.theme().success)
+            }
+            VerificationPhase::Waiting | VerificationPhase::Confirmed => {
+                (gpui_kit::assets::IconName::MonitorSmartphone, muted)
+            }
+            _ => (gpui_kit::assets::IconName::ShieldCheck, muted),
+        };
         let mut body = v_flex()
             .id("verification-flow")
+            .w_full()
             .gap(px(12.))
             .p(px(16.))
             .rounded(px(8.))
-            .bg(cx.theme().secondary);
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary.opacity(0.35))
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .child(Icon::new(icon).text_color(tint))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .child(div().text_color(muted).child(detail)),
+                    ),
+            );
+        if let VerificationPhase::Emojis(emojis) = &flow.phase {
+            body = body.child(
+                h_flex()
+                    .id("verification-emojis")
+                    .w_full()
+                    .justify_between()
+                    .py(px(4.))
+                    .children(emojis.iter().map(|(symbol, name)| {
+                        v_flex()
+                            .flex_1()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(div().text_size(px(30.)).child(symbol.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(muted)
+                                    .child(name.clone()),
+                            )
+                    })),
+            );
+        }
+        let mut actions = h_flex().w_full().justify_end().gap(px(8.));
         match &flow.phase {
             VerificationPhase::Requested => {
-                body = body
-                    .child(div().child("Another device wants to verify with you."))
+                actions = actions
+                    .child(
+                        Button::new("cancel-verification")
+                            .label("Decline")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.perform_security(SecurityAction::Cancel(false), window, cx)
+                            })),
+                    )
                     .child(
                         Button::new("accept-verification")
                             .primary()
-                            .label("Accept verification")
+                            .label("Accept")
                             .disabled(self.busy || self.preview)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.perform_security(SecurityAction::Accept, window, cx)
                             })),
                     );
             }
-            VerificationPhase::Waiting => {
-                body = body.child(div().child("Waiting for the other device…"));
+            VerificationPhase::Emojis(_) => {
+                actions = actions
+                    .child(
+                        Button::new("mismatch-verification")
+                            .label("They Don’t Match")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.perform_security(SecurityAction::Cancel(true), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("confirm-verification")
+                            .primary()
+                            .label("They Match")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.perform_security(SecurityAction::Confirm, window, cx)
+                            })),
+                    );
             }
-            VerificationPhase::Emojis(emojis) => {
-                body =
-                    body.child(div().child("Do these seven emojis match on both devices?"))
-                        .child(h_flex().gap(px(12.)).children(emojis.iter().map(
-                            |(symbol, name)| {
-                                v_flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(div().text_size(px(28.)).child(symbol.clone()))
-                                    .child(div().text_size(px(11.)).child(name.clone()))
-                            },
-                        )))
-                        .child(
-                            Button::new("confirm-verification")
-                                .primary()
-                                .label("They match")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.perform_security(SecurityAction::Confirm, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("mismatch-verification")
-                                .label("They don’t match")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.perform_security(SecurityAction::Cancel(true), window, cx)
-                                })),
-                        );
+            VerificationPhase::Waiting | VerificationPhase::Confirmed => {
+                if own && self.snapshot.security.backup_exists && !self.snapshot.security.verified {
+                    actions = actions.child(
+                        Button::new("verification-use-recovery")
+                            .ghost()
+                            .label("Use Recovery Key Instead")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.perform_security(SecurityAction::Cancel(false), window, cx);
+                                this.security_restore = true;
+                                cx.notify();
+                            })),
+                    );
+                }
+                actions = actions.child(
+                    Button::new("cancel-verification")
+                        .label("Cancel")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.perform_security(SecurityAction::Cancel(false), window, cx)
+                        })),
+                );
             }
-            VerificationPhase::Confirmed => {
-                body = body.child(div().child("Confirmed here. Waiting for the other device…"));
-            }
-            VerificationPhase::Done => {
-                body = body.child(div().child(
-                    "Device verified. Encrypted conversations update as keys become available.",
-                ));
-            }
-            VerificationPhase::Cancelled => {
-                body = body.child(div().child("Verification cancelled. You can start again."));
-            }
+            VerificationPhase::Done | VerificationPhase::Cancelled => {}
         }
-        if !matches!(
-            flow.phase,
-            VerificationPhase::Done | VerificationPhase::Cancelled
-        ) {
-            body = body.child(
-                Button::new("cancel-verification")
-                    .label("Cancel verification")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.perform_security(SecurityAction::Cancel(false), window, cx)
-                    })),
-            );
-        }
-        body.into_any_element()
+        body.child(actions).into_any_element()
     }
 }

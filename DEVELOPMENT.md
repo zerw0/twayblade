@@ -160,6 +160,7 @@ cargo run --locked -p twayblade -- --preview-invites
 cargo run --locked -p twayblade -- --preview-viewer
 cargo run --locked -p twayblade -- --preview-subspaces
 cargo run --locked -p twayblade -- --preview-large
+cargo run --locked -p twayblade -- --preview-verify-start
 ```
 
 `--preview-notification --preview-no-message-preview` shows the private “New message”
