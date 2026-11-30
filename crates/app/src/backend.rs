@@ -219,6 +219,9 @@ struct State {
     /// Rooms whose ring was declined or dismissed here, until it ends.
     handled_rings: std::collections::HashSet<String>,
     activity_task: Option<JoinHandle<()>>,
+    /// The latest reaction seen per room this session (#154); shown in
+    /// place of the latest message when newer.
+    latest_reactions: std::collections::HashMap<String, twayblade_core::activity::RoomPreview>,
     /// Media kept on this device, in bytes (#174); `None` keeps it in memory.
     media_cache_limit: Option<u64>,
 }
@@ -253,6 +256,7 @@ impl State {
         if let Some(task) = self.activity_task.take() {
             task.abort();
         }
+        self.latest_reactions.clear();
         self.epoch = self.epoch.wrapping_add(1);
         self.selection = self.selection.wrapping_add(1);
     }
@@ -1088,12 +1092,53 @@ impl Backend {
             if state.epoch != epoch {
                 return;
             }
-            let previews: std::collections::HashMap<_, _> = previews
+            let mut previews: std::collections::HashMap<_, _> = previews
                 .into_iter()
                 .map(|preview| (preview.room.clone(), preview))
                 .collect();
+            for room in &rooms {
+                if let Some(reaction) = state.latest_reactions.get(room) {
+                    overlay_reaction(&mut previews, reaction.clone());
+                }
+            }
             if updates.borrow().activity_previews != previews {
                 publish(&updates, |view| view.activity_previews = previews);
+            }
+        }));
+    }
+
+    /// Keeps the latest reaction of each room and shows it in the room's
+    /// preview when it is newer than the latest message (#154).
+    fn observe_reactions(&self, state: &mut State, account: Account) {
+        let epoch = state.epoch;
+        let shared = self.state.clone();
+        let updates = self.updates.clone();
+        state.tasks.push(self.runtime.spawn(async move {
+            let reactions = account.reaction_previews();
+            futures_util::pin_mut!(reactions);
+            while let Some(reaction) = reactions.next().await {
+                let Ok(mut state) = shared.lock() else {
+                    return;
+                };
+                if state.epoch != epoch {
+                    return;
+                }
+                state
+                    .latest_reactions
+                    .insert(reaction.room.clone(), reaction.clone());
+                // Only rooms whose previews were asked for are updated here.
+                if !updates
+                    .borrow()
+                    .activity_previews
+                    .contains_key(&reaction.room)
+                {
+                    continue;
+                }
+                let mut previews = updates.borrow().activity_previews.clone();
+                overlay_reaction(&mut previews, reaction);
+                if updates.borrow().activity_previews != previews {
+                    publish(&updates, |view| view.activity_previews = previews);
+                }
             }
         }));
     }
@@ -2288,6 +2333,7 @@ impl Backend {
             snapshot.sync_status = "Connecting…".into();
         });
         calls::observe(self, &mut state, account.clone());
+        self.observe_reactions(&mut state, account.clone());
         state.tasks.push(self.runtime.spawn(notifications::run(
             account.clone(),
             epoch,
@@ -2485,8 +2531,54 @@ fn release_in_runtime<T>(runtime: &Runtime, value: T) {
     drop(value);
 }
 
+/// A reaction replaces a room's preview only when it is at least as new as
+/// what the preview shows; an older one never hides a newer message.
+fn overlay_reaction(
+    previews: &mut std::collections::HashMap<String, twayblade_core::activity::RoomPreview>,
+    reaction: twayblade_core::activity::RoomPreview,
+) {
+    let newer = previews
+        .get(&reaction.room)
+        .is_none_or(|shown| reaction.timestamp_ms >= shown.timestamp_ms);
+    if newer {
+        previews.insert(reaction.room.clone(), reaction);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reaction_shows_only_when_it_is_newer_than_the_preview() {
+        use twayblade_core::activity::{PreviewBody, RoomPreview};
+        let preview = |at, body| RoomPreview {
+            room: "!r".into(),
+            sender: "@sam:example.org".into(),
+            sender_name: "Sam".into(),
+            own: false,
+            body,
+            timestamp_ms: at,
+        };
+        let reaction = |at| {
+            preview(
+                at,
+                PreviewBody::Reaction {
+                    key: "👍".into(),
+                    target: None,
+                },
+            )
+        };
+        let mut previews = std::collections::HashMap::new();
+        previews.insert("!r".to_owned(), preview(10, PreviewBody::Text("hi".into())));
+        super::overlay_reaction(&mut previews, reaction(5));
+        assert_eq!(previews["!r"].body, PreviewBody::Text("hi".into()));
+        super::overlay_reaction(&mut previews, reaction(20));
+        assert!(matches!(previews["!r"].body, PreviewBody::Reaction { .. }));
+        // A room with no message preview yet takes the reaction.
+        let mut empty = std::collections::HashMap::new();
+        super::overlay_reaction(&mut empty, reaction(1));
+        assert!(empty.contains_key("!r"));
+    }
+
     #[test]
     fn offline_lasts_until_the_connection_is_back() {
         use super::{SyncStatus::*, next_offline};

@@ -21,6 +21,12 @@ pub enum PreviewBody {
     Poll,
     Encrypted,
     Deleted,
+    /// A reaction newer than the latest message (#154). `target` is a one-line
+    /// excerpt of the text it reacted to, when it can be read.
+    Reaction {
+        key: String,
+        target: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +82,41 @@ pub(crate) fn preview_body(content: &TimelineItemContent) -> Option<PreviewBody>
     })
 }
 
+/// Reactions waiting to be turned into previews; older ones are dropped.
+const REACTION_QUEUE: usize = 64;
+
+/// One-line excerpt of the text a reaction points at, if it is a text-like
+/// message this device can read.
+async fn reaction_target(
+    room: &matrix_sdk::Room,
+    target: &matrix_sdk::ruma::EventId,
+) -> Option<String> {
+    use matrix_sdk::ruma::events::{
+        AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
+    };
+    let event = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        room.load_or_fetch_event(target, None),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+        SyncMessageLikeEvent::Original(message),
+    )) = event.raw().deserialize().ok()?
+    else {
+        return None;
+    };
+    let text = match &message.content.msgtype {
+        MessageType::Text(_) | MessageType::Notice(_) | MessageType::Emote(_) => {
+            one_line(message.content.body())
+        }
+        MessageType::File(file) => one_line(file.filename()),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
 fn room(account: &Account, id: &str) -> Option<matrix_sdk::Room> {
     RoomId::parse(id)
         .ok()
@@ -122,6 +163,54 @@ impl Account {
             });
         }
         previews
+    }
+
+    /// Reactions arriving through sync, as previews of their room (#154).
+    /// The SDK's latest event never counts reactions, so callers lay these
+    /// over `room_previews` when they are newer. Reactions in encrypted rooms
+    /// arrive decrypted; ones this device cannot decrypt are not seen.
+    pub fn reaction_previews(
+        &self,
+    ) -> impl futures_util::Stream<Item = RoomPreview> + Send + 'static + use<> {
+        use matrix_sdk::ruma::events::reaction::OriginalSyncReactionEvent;
+        let client = self.client.clone();
+        // Registered now, not on first poll, so nothing synced in between is missed.
+        let (sender, mut queue) = tokio::sync::mpsc::channel(REACTION_QUEUE);
+        let handler = client.add_event_handler(
+            move |event: OriginalSyncReactionEvent, room: matrix_sdk::Room| {
+                let sender = sender.clone();
+                async move {
+                    // A full queue drops the reaction; a later one replaces it anyway.
+                    let _ = sender.try_send((room, event));
+                }
+            },
+        );
+        let guard = client.event_handler_drop_guard(handler);
+        async_stream::stream! {
+            let _guard = guard;
+            let own = client.user_id().map(ToOwned::to_owned);
+            while let Some((room, event)) = queue.recv().await {
+                let relation = &event.content.relates_to;
+                let sender_name = room
+                    .get_member_no_sync(&event.sender)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|member| member.display_name().map(ToOwned::to_owned))
+                    .unwrap_or_else(|| event.sender.to_string());
+                yield RoomPreview {
+                    room: room.room_id().to_string(),
+                    sender: event.sender.to_string(),
+                    sender_name,
+                    own: own.as_deref() == Some(&*event.sender),
+                    body: PreviewBody::Reaction {
+                        key: relation.key.chars().take(PREVIEW_CHARS).collect(),
+                        target: reaction_target(&room, &relation.event_id).await,
+                    },
+                    timestamp_ms: u64::from(event.origin_server_ts.0),
+                };
+            }
+        }
     }
 
     /// Marks every listed room read up to its latest event (read marker and
