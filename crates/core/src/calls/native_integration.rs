@@ -903,6 +903,114 @@ async fn native_matrixrtc_ringing_element_host() {
     }
 }
 
+/// #99: Element rings and hangs up before anyone answers. The ring leaves the
+/// inbox because the caller left, well before its lifetime runs out; the app
+/// lists exactly that as a missed call.
+#[tokio::test]
+#[ignore = "requires isolated TLS Synapse/LiveKit and Element Call"]
+async fn native_matrixrtc_ring_ends_when_the_caller_hangs_up() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (accounts, mut tasks, room, fixture) = fixture_pair().await;
+    checked(room.set_is_direct(true).await, "mark fixture DM");
+    let (_actions, receive) = tokio::sync::mpsc::channel(32);
+    let (send, mut activity) = tokio::sync::watch::channel(CallActivity::default());
+    let account = accounts[0].clone();
+    tasks.0.push(tokio::spawn(async move {
+        let stream = account.call_activity(receive);
+        tokio::pin!(stream);
+        while let Some(snapshot) = stream.next().await {
+            send.send_replace(snapshot);
+        }
+    }));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut peer = checked(
+        tokio::process::Command::new("node")
+            .arg(root.join("tests/integration/browser/peer.mjs"))
+            .env("PLAYWRIGHT_BROWSERS_PATH", root.join("target/playwright"))
+            .current_dir(&root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn(),
+        "ring peer",
+    );
+    let mut input = peer.stdin.take().unwrap();
+    let config = serde_json::json!({"ringing":true,"room_id":room.room_id(),"username":fixture["scenario_bob_username"],"password":fixture["scenario_bob_password"]});
+    checked(
+        input.write_all(format!("{config}\n").as_bytes()).await,
+        "ring peer private config",
+    );
+    drop(config);
+    let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
+    let ready = checked(
+        timeout(Duration::from_secs(90), lines.next_line()).await,
+        "ring peer deadline",
+    );
+    let ready: serde_json::Value = checked(
+        serde_json::from_str(&checked(ready, "ring readiness").expect("peer ended")),
+        "ring readiness JSON",
+    );
+    assert_eq!(
+        ready["ready"], true,
+        "ring peer failed at stage {}",
+        ready["stage"]
+    );
+    // The peer's progress lines are not needed here; drain them so it never blocks.
+    let drain = tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+
+    checked(
+        input.write_all(b"{\"join\":true}\n").await,
+        "Element starts ringing",
+    );
+    checked(
+        timeout(Duration::from_secs(30), async {
+            while activity.borrow().incoming_calls.is_empty() {
+                checked(activity.changed().await, "incoming call update");
+            }
+        })
+        .await,
+        "Element ring arrives through SDK sync",
+    );
+    let ring = activity.borrow().incoming_calls[0].clone();
+    assert!(ring.ringing);
+    assert_eq!(ring.caller_user, ready["user_id"].as_str().unwrap());
+
+    checked(
+        input.write_all(b"{\"hangup\":true}\n").await,
+        "Element hangs up",
+    );
+    checked(
+        timeout(Duration::from_secs(30), async {
+            while !activity.borrow().incoming_calls.is_empty() {
+                checked(activity.changed().await, "ring ends");
+            }
+        })
+        .await,
+        "ring ends after the caller hangs up",
+    );
+    let ended = crate::calls::ringing::now_ms();
+    assert!(
+        ended < ring.expires,
+        "the ring ended by the caller leaving, not by expiry ({} ms early)",
+        ring.expires.saturating_sub(ended)
+    );
+    checked(
+        input.write_all(b"{\"stop\":true}\n").await,
+        "ring peer stop",
+    );
+    checked(
+        timeout(Duration::from_secs(15), peer.wait()).await,
+        "ring peer exit",
+    )
+    .expect("peer wait");
+    drain.abort();
+    println!(
+        "missed ring: ended {} ms before its lifetime when the caller hung up",
+        ring.expires - ended
+    );
+}
+
 async fn verify_playback_controls(a: &CallHandle, b: &CallHandle, accounts: &[Account]) {
     let id = format!(
         "{}:{}",

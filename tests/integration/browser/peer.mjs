@@ -109,6 +109,12 @@ try{
         await page.getByTestId('lobby_joinCall').click();
         await page.waitForFunction(()=>window.rtcSession?.isJoined(),{},{timeout:30000});
       }
+      if(command.hangup){
+        // The caller gives up before anyone answers: the ring must end for the
+        // callee without waiting for its lifetime (a missed call).
+        await page.getByTestId('incall_leave').click();
+        await page.waitForFunction(()=>!window.rtcSession?.isJoined(),{},{timeout:30000});
+      }
       if(command.decline){
         // The standalone SPA receives declines; its host normally sends them.
         // Exercise that host path through this exact bundled Matrix SDK client.
