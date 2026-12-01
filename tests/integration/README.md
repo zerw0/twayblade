@@ -39,6 +39,11 @@ decoding after the five-second key-switch grace period. A later native departure
 must remove its membership and rotate the last sender again. Only counters and
 stage names are printed; the key-index query exists only in test builds.
 
+`native_matrixrtc_ring_ends_when_the_caller_hangs_up` (#99): Element rings a
+DM, then hangs up with its real Leave control before anyone answers. The ring
+must leave the native inbox (`call_activity`) because the caller left, before
+its lifetime runs out. The app lists such a ring as a missed call.
+
 For the group case alone, set
 `MATRIX_TEST_CALL_FILTER=native_matrixrtc_three_party` before the runner command.
 The fixture generates a fresh Alice/Bob/Carol account set for each call run;
