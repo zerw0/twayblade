@@ -28,6 +28,19 @@ const LEGACY_SERVICE: &str = if cfg!(debug_assertions) {
 };
 const ACCOUNT: &str = "active-session-v1";
 
+/// The application's folders (accounts, stores, preferences). Debug builds
+/// use their own, as they use their own credential service: sharing the
+/// account list let a development run treat the installed app's accounts as
+/// missing, and an older branch's build reset the installed app's settings.
+pub fn project_dirs() -> Option<directories::ProjectDirs> {
+    let application = if cfg!(debug_assertions) {
+        "Twayblade Development"
+    } else {
+        "Twayblade"
+    };
+    directories::ProjectDirs::from("", "Twayblade", application)
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error(
     "Secure credential storage is unavailable or locked. Unlock your OS credential store and retry."

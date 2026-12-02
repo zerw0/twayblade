@@ -282,9 +282,12 @@ pub struct InstanceLock(#[allow(dead_code)] std::fs::File);
 /// "Twayblade" (sessions/encrypted stores, preferences). Skipped when the new
 /// folders already exist or the old app still holds its instance lock.
 pub fn migrate_legacy_storage() {
+    if cfg!(debug_assertions) {
+        return;
+    }
     let (Some(old), Some(new)) = (
         ProjectDirs::from("", "MatrixClient", "MatrixClient"),
-        ProjectDirs::from("", "Twayblade", "Twayblade"),
+        secrets::project_dirs(),
     ) else {
         return;
     };
@@ -309,7 +312,7 @@ pub fn migrate_legacy_storage() {
 }
 
 pub fn lock_instance() -> Result<InstanceLock, AuthError> {
-    let dirs = ProjectDirs::from("", "Twayblade", "Twayblade").ok_or(AuthError::Storage)?;
+    let dirs = secrets::project_dirs().ok_or(AuthError::Storage)?;
     let dir = dirs.data_local_dir();
     std::fs::create_dir_all(dir).map_err(|_| AuthError::Storage)?;
     let file = std::fs::File::create(dir.join("instance.lock")).map_err(|_| AuthError::Storage)?;
@@ -330,7 +333,7 @@ struct AuthContext {
 
 impl AuthContext {
     fn application() -> Result<Self, AuthError> {
-        let dirs = ProjectDirs::from("", "Twayblade", "Twayblade").ok_or(AuthError::Storage)?;
+        let dirs = secrets::project_dirs().ok_or(AuthError::Storage)?;
         Ok(Self {
             session_store: secrets::SessionStore::default(),
             data_dir: dirs.data_local_dir().to_owned(),
@@ -364,6 +367,7 @@ impl AuthContext {
             user_id: String::new(),
             homeserver: record.homeserver.clone(),
             pending: true,
+            missing: false,
         };
         accounts::update(&self.data_dir, |index| {
             index.accounts.push(entry);
@@ -390,9 +394,16 @@ impl AuthContext {
     /// is already saved, before anything is connected.
     fn complete(&self, record: &SavedSession) -> Result<(), AuthError> {
         let user_id = record.user_id().ok_or(AuthError::Storage)?;
-        accounts::update(&self.data_dir, |index| {
+        let superseded = accounts::update(&self.data_dir, |index| {
             index.complete(record.store_id, &user_id)
-        })
+        })?;
+        // The new sign-in replaces an earlier one of this user whose
+        // credential was lost; that device's store has no further use.
+        for store_id in superseded {
+            let _ = self.slot(store_id).delete_sync();
+            let _ = std::fs::remove_dir_all(self.store_path(store_id));
+        }
+        Ok(())
     }
 
     /// Runs once at launch, before the first restore: moves the original
@@ -427,6 +438,7 @@ impl AuthContext {
                                 user_id,
                                 homeserver: record.homeserver.clone(),
                                 pending: false,
+                                missing: false,
                             },
                         );
                     }
@@ -441,6 +453,18 @@ impl AuthContext {
                 .delete()
                 .await
                 .map_err(|_| AuthError::Storage)?;
+        }
+        // Bring back accounts whose credential is readable again.
+        let missing: Vec<Uuid> = accounts::read(&self.data_dir)?
+            .map(|index| index.missing().map(|entry| entry.store_id).collect())
+            .unwrap_or_default();
+        for store_id in missing {
+            if self.credential(store_id).await.is_some() {
+                accounts::update(&self.data_dir, |index| {
+                    index.set_missing(store_id, false);
+                    Ok(())
+                })?;
+            }
         }
         let pending: Vec<Uuid> = accounts::read(&self.data_dir)?
             .map(|index| {
@@ -464,6 +488,16 @@ impl AuthContext {
             })?;
         }
         Ok(())
+    }
+}
+
+impl AuthContext {
+    /// The saved session of `store_id`; `None` when its credential is
+    /// missing, unreadable or belongs to another slot.
+    async fn credential(&self, store_id: Uuid) -> Option<SavedSession> {
+        let value = self.slot(store_id).load().await.ok()??;
+        let record: SavedSession = serde_json::from_str(&value).ok()?;
+        (record.store_id == store_id && record.user_id().is_some()).then_some(record)
     }
 }
 
@@ -539,7 +573,8 @@ async fn restore_in(context: &AuthContext) -> Result<Option<Account>, AuthError>
     }
 }
 
-/// `None` (after removing the entry) when the account's credential is gone.
+/// `None` when the account's credential is gone. The entry and its store are
+/// kept, hidden, rather than deleted: see [`accounts::Entry::missing`].
 async fn restore_entry(
     context: &AuthContext,
     store_id: Uuid,
@@ -559,10 +594,8 @@ async fn restore_entry(
         None => None,
     };
     let Some(mut record) = record else {
-        let _ = slot.delete().await;
-        remove_store(&context.store_path(store_id)).await?;
         accounts::update(&context.data_dir, |index| {
-            index.remove(store_id);
+            index.set_missing(store_id, true);
             Ok(())
         })?;
         return Ok(None);
@@ -841,6 +874,70 @@ mod account_storage {
         assert_eq!(saved_accounts_in(&context).expect("list").len(), 1);
 
         let _ = context.slot(legacy.store_id).delete().await;
+        let _ = tokio::fs::remove_dir_all(&context.data_dir).await;
+    }
+
+    /// A launch that cannot find an account's credential (another build's
+    /// Keychain service, a cleared or unreadable item) must not delete the
+    /// account or its encrypted store. Touches the OS credential store under
+    /// an isolated service name and removes what it writes.
+    #[tokio::test]
+    #[ignore = "requires an unlocked OS credential store"]
+    async fn a_missing_credential_keeps_the_account_and_its_store() {
+        let scope = Uuid::new_v4();
+        let context = AuthContext {
+            session_store: secrets::SessionStore::new(&format!(
+                "twayblade.integration.missing.{scope}"
+            )),
+            data_dir: std::env::temp_dir().join(format!("twayblade-missing-{scope}")),
+            root_certificate: None,
+        };
+        let mut saved = context
+            .begin_new("https://matrix.example.org/".into())
+            .await
+            .expect("sign-in");
+        saved.session = record(user_id!("@alice:example.org")).session;
+        context.save(&saved).await.expect("credential");
+        context.complete(&saved).expect("listed");
+        let store = context.store_path(saved.store_id);
+        tokio::fs::create_dir_all(&store).await.expect("store");
+
+        // The credential is not there at launch.
+        context.slot(saved.store_id).delete().await.expect("hide");
+        assert!(restore_in(&context).await.expect("restore").is_none());
+        assert!(store.exists(), "the encrypted store is kept");
+        assert!(saved_accounts_in(&context).expect("list").is_empty());
+        let index = accounts::read(&context.data_dir)
+            .expect("read")
+            .expect("index");
+        assert!(index.accounts[0].missing, "the entry is kept, set aside");
+
+        // It comes back once the credential is readable again.
+        context.save(&saved).await.expect("credential back");
+        context.prepare().await.expect("prepare");
+        assert_eq!(saved_accounts_in(&context).expect("list").len(), 1);
+
+        // Lost again, then the same user signs in anew: the old entry, its
+        // store and slot are superseded by the new sign-in.
+        context.slot(saved.store_id).delete().await.expect("hide");
+        assert!(restore_in(&context).await.expect("restore").is_none());
+        let mut again = context
+            .begin_new("https://matrix.example.org/".into())
+            .await
+            .expect("sign-in again");
+        again.session = record(user_id!("@alice:example.org")).session;
+        context.save(&again).await.expect("credential");
+        context
+            .complete(&again)
+            .expect("not a duplicate of a missing entry");
+        assert!(!store.exists(), "the superseded store is removed");
+        let index = accounts::read(&context.data_dir)
+            .expect("read")
+            .expect("index");
+        assert_eq!(index.accounts.len(), 1);
+        assert_eq!(index.launch(), Some(again.store_id));
+
+        let _ = context.slot(again.store_id).delete().await;
         let _ = tokio::fs::remove_dir_all(&context.data_dir).await;
     }
 }
