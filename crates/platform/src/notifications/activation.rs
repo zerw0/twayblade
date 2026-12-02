@@ -53,11 +53,16 @@ impl LaunchActivation {
 }
 #[cfg(any(target_os = "macos", test))]
 fn decode(payload: &str) -> Option<LaunchActivation> {
+    parse(payload).filter(LaunchActivation::valid)
+}
+/// The stored target, valid or expired: used to find an account's own
+/// notifications, not to open them.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn parse(payload: &str) -> Option<LaunchActivation> {
     if payload.len() > 8192 {
         return None;
     }
-    let target: LaunchActivation = serde_json::from_str(payload).ok()?;
-    target.valid().then_some(target)
+    serde_json::from_str(payload).ok()
 }
 fn queue() -> &'static watch::Sender<Option<LaunchActivation>> {
     static QUEUE: OnceLock<watch::Sender<Option<LaunchActivation>>> = OnceLock::new();
@@ -76,12 +81,28 @@ pub fn acknowledge_launch(target: &LaunchActivation) {
         }
     });
 }
-/// Explicit logout clears deferred targets and macOS notifications retained from
-/// earlier process instances (the application supports one account).
+/// Drops a deferred launch target, for example when another account is
+/// opened. Delivered notifications stay: each still opens its own account.
 pub fn clear_launch_activation() {
     queue().send_replace(None);
+}
+/// After signing out of one account: removes its deferred target and its
+/// delivered notifications, identified by [`LaunchActivation::identity`] and
+/// the account's instance. Other accounts' notifications stay.
+pub fn clear_account_notifications(identity: &str, account: u128) {
+    queue().send_if_modified(|current| {
+        let ours = current
+            .as_ref()
+            .is_some_and(|target| target.identity == identity);
+        if ours {
+            *current = None;
+        }
+        ours
+    });
     #[cfg(target_os = "macos")]
-    super::macos::clear_delivered();
+    super::macos::clear_account(identity.to_owned(), account);
+    #[cfg(not(target_os = "macos"))]
+    let _ = account;
 }
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn receive_launch(payload: &str) {
@@ -113,6 +134,12 @@ mod tests {
         assert!(!target.valid_at(target.issued_ms.saturating_sub(60_001)));
         assert!(decode(&"x".repeat(8193)).is_none());
         assert!(decode("{\"body\":\"private\"}").is_none());
+        // An expired target is not opened, but still identifies its account.
+        let mut expired = target.clone();
+        expired.issued_ms = 0;
+        let payload = serde_json::to_string(&expired).unwrap();
+        assert!(decode(&payload).is_none());
+        assert!(parse(&payload).is_some_and(|found| found.identity == target.identity));
     }
     #[test]
     fn cold_responses_wait_for_a_late_subscriber_and_old_ack_cannot_drop_a_new_click() {
@@ -129,6 +156,16 @@ mod tests {
         acknowledge_launch(&first);
         assert!(receiver.borrow().as_ref() == Some(&second));
         acknowledge_launch(&second);
+        assert!(receiver.borrow().is_none());
+
+        // Signing out of one account drops only that account's deferred click.
+        receive_launch(&serde_json::to_string(&second).unwrap());
+        clear_account_notifications("first-device", 1);
+        assert!(
+            receiver.borrow().as_ref() == Some(&second),
+            "another account's"
+        );
+        clear_account_notifications("second-device", 2);
         assert!(receiver.borrow().is_none());
     }
 }

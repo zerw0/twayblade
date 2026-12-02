@@ -967,9 +967,14 @@ impl Backend {
             .account
             .clone()
             .ok_or_else(|| failure("No saved session."))?;
+        let identity = account.notification_identity();
         self.runtime
             .block_on(account.discard_revoked_session())
             .map_err(auth_failure)?;
+        twayblade_platform::notifications::clear_account_notifications(
+            &identity,
+            account.instance_id(),
+        );
         let mut state = self
             .state
             .lock()
@@ -2251,9 +2256,14 @@ impl Backend {
             state.account.clone()
         };
         if let Some(account) = account {
+            let identity = account.notification_identity();
             self.runtime
                 .block_on(account.logout())
                 .map_err(auth_failure)?;
+            twayblade_platform::notifications::clear_account_notifications(
+                &identity,
+                account.instance_id(),
+            );
         }
         let mut state = self
             .state
@@ -2261,7 +2271,6 @@ impl Backend {
             .map_err(|_| failure("Session is unavailable."))?;
         state.stop();
         state.account = None;
-        twayblade_platform::notifications::clear_launch_activation();
         publish(&self.updates, |snapshot| {
             snapshot.clear_account(state.previews.size);
         });
