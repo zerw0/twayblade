@@ -293,13 +293,41 @@ pub async fn dismiss(id: &str) {
             ]));
     }
 }
-pub(super) fn clear_delivered() {
+/// Removes one account's waiting responses and delivered notifications.
+pub(super) fn clear_account(identity: String, account: u128) {
     if let Ok(mut map) = pending().lock() {
-        map.clear();
+        map.retain(|_, (_, target)| target.account != account);
     }
-    if bundled() {
-        UNUserNotificationCenter::currentNotificationCenter().removeAllDeliveredNotifications();
+    if !bundled() {
+        return;
     }
+    let callback = block2::RcBlock::new(
+        move |delivered: std::ptr::NonNull<NSArray<UNNotification>>| {
+            // SAFETY: UserNotifications passes a live array for the duration
+            // of this callback.
+            let delivered = unsafe { delivered.as_ref() };
+            let key = NSString::from_str(PAYLOAD_KEY);
+            let ours: Vec<Retained<NSString>> = delivered
+                .iter()
+                .filter_map(|notification| {
+                    let request = notification.request();
+                    let info = request.content().userInfo();
+                    let value = info.objectForKey(key.as_ref())?;
+                    let payload = value.downcast_ref::<NSString>()?;
+                    let target = super::activation::parse(&payload.to_string())?;
+                    (target.identity == identity).then(|| request.identifier())
+                })
+                .collect();
+            if !ours.is_empty() {
+                UNUserNotificationCenter::currentNotificationCenter()
+                    .removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(
+                        &ours,
+                    ));
+            }
+        },
+    );
+    UNUserNotificationCenter::currentNotificationCenter()
+        .getDeliveredNotificationsWithCompletionHandler(&callback);
 }
 pub async fn set_badge(count: u64) -> Result<(), NotificationError> {
     if bundled() {

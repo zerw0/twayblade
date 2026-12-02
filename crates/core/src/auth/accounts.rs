@@ -32,6 +32,12 @@ pub(super) struct Entry {
     /// are removed at the next launch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) pending: bool,
+    /// Its credential could not be found at launch. The entry and its
+    /// encrypted store are kept, hidden, until the credential reappears or
+    /// the same user signs in again: a missing Keychain item is not proof
+    /// that the user signed out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) missing: bool,
 }
 
 /// A saved account as shown in the account switcher. No credentials.
@@ -44,7 +50,27 @@ pub struct SavedAccount {
 
 impl Index {
     pub(super) fn ready(&self) -> impl Iterator<Item = &Entry> {
-        self.accounts.iter().filter(|entry| !entry.pending)
+        self.accounts
+            .iter()
+            .filter(|entry| !entry.pending && !entry.missing)
+    }
+
+    /// Hides (or brings back) an account whose credential is missing.
+    pub(super) fn set_missing(&mut self, store_id: Uuid, missing: bool) {
+        if let Some(entry) = self
+            .accounts
+            .iter_mut()
+            .find(|entry| entry.store_id == store_id)
+        {
+            entry.missing = missing;
+        }
+        if missing && self.active == Some(store_id) {
+            self.active = None;
+        }
+    }
+
+    pub(super) fn missing(&self) -> impl Iterator<Item = &Entry> {
+        self.accounts.iter().filter(|entry| entry.missing)
     }
 
     /// The account to open at launch: the last active one, else the first.
@@ -72,8 +98,14 @@ impl Index {
     }
 
     /// Marks a pending sign-in as finished and active. Fails without changes
-    /// when the same Matrix user is already saved under another slot.
-    pub(super) fn complete(&mut self, store_id: Uuid, user_id: &str) -> Result<(), AuthError> {
+    /// when the same Matrix user is already saved under another slot. Entries
+    /// of the same user whose credential went missing are superseded: they
+    /// are removed, and their store IDs returned so their stores can go too.
+    pub(super) fn complete(
+        &mut self,
+        store_id: Uuid,
+        user_id: &str,
+    ) -> Result<Vec<Uuid>, AuthError> {
         if self
             .ready()
             .any(|entry| entry.store_id != store_id && entry.user_id == user_id)
@@ -88,7 +120,15 @@ impl Index {
         entry.user_id = user_id.to_owned();
         entry.pending = false;
         self.active = Some(store_id);
-        Ok(())
+        let superseded: Vec<Uuid> = self
+            .missing()
+            .filter(|entry| entry.user_id == user_id)
+            .map(|entry| entry.store_id)
+            .collect();
+        for id in &superseded {
+            self.remove(*id);
+        }
+        Ok(superseded)
     }
 }
 
@@ -141,6 +181,7 @@ mod tests {
             user_id: user.into(),
             homeserver: "https://example.org/".into(),
             pending,
+            missing: false,
         }
     }
 
@@ -198,6 +239,38 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["@a:example.org", "@b:example.org"]
         );
+    }
+
+    #[test]
+    fn a_missing_account_is_hidden_until_found_or_superseded() {
+        let lost = entry("@a:example.org", false);
+        let other = entry("@b:example.org", false);
+        let mut index = Index {
+            version: VERSION,
+            active: Some(lost.store_id),
+            accounts: vec![lost.clone(), other.clone()],
+        };
+        index.set_missing(lost.store_id, true);
+        assert_eq!(index.launch(), Some(other.store_id), "the next one opens");
+        assert_eq!(index.saved().len(), 1, "not offered in the switcher");
+        assert_eq!(index.accounts.len(), 2, "but kept");
+        index.set_missing(lost.store_id, false);
+        assert_eq!(index.saved().len(), 2, "found again");
+
+        index.set_missing(lost.store_id, true);
+        let adding = entry("", true);
+        index.accounts.push(adding.clone());
+        let superseded = index
+            .complete(adding.store_id, "@a:example.org")
+            .expect("a missing entry is no duplicate");
+        assert_eq!(superseded, [lost.store_id]);
+        assert!(index.accounts.iter().all(|e| e.store_id != lost.store_id));
+        // An old file without the field reads as present.
+        let old: Entry = serde_json::from_str(
+            r#"{"store_id":"00000000-0000-0000-0000-000000000000","user_id":"@a:x","homeserver":"https://x/"}"#,
+        )
+        .expect("old entry");
+        assert!(!old.missing);
     }
 
     #[test]

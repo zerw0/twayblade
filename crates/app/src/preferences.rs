@@ -27,13 +27,33 @@ pub(super) struct Preferences {
 /// theme it does not have) falls back to its defaults on its own instead of
 /// resetting every preference. Unknown fields are ignored for the same reason:
 /// development and release builds share this file.
+/// Reads one section, keeping every field it can. A value this build does not
+/// recognise (written by a newer version, say) resets only that field, not
+/// the whole section.
 fn section<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned + Default,
+    T: serde::de::DeserializeOwned + Serialize + Default,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(T::deserialize(value).unwrap_or_default())
+    if let Ok(section) = T::deserialize(&value) {
+        return Ok(section);
+    }
+    let (serde_json::Value::Object(fields), Ok(serde_json::Value::Object(mut kept))) =
+        (value, serde_json::to_value(T::default()))
+    else {
+        return Ok(T::default());
+    };
+    for (name, field) in fields {
+        let previous = kept.insert(name.clone(), field);
+        if T::deserialize(&serde_json::Value::Object(kept.clone())).is_err() {
+            match previous {
+                Some(previous) => kept.insert(name, previous),
+                None => kept.remove(&name),
+            };
+        }
+    }
+    Ok(T::deserialize(serde_json::Value::Object(kept)).unwrap_or_default())
 }
 /// Call view choices that carry over between calls.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,7 +421,7 @@ impl Default for Chat {
 impl Preferences {
     pub fn path() -> Option<PathBuf> {
         Some(
-            directories::ProjectDirs::from("", "Twayblade", "Twayblade")?
+            twayblade_platform::project_dirs()?
                 .config_dir()
                 .join("preferences.json"),
         )
@@ -509,7 +529,16 @@ mod tests {
         )
         .unwrap();
         let loaded = Preferences::load(&path).unwrap();
-        assert_eq!(loaded.appearance, Appearance::default());
+        // Only the unreadable field falls back; the rest of its section stays.
+        assert_eq!(loaded.appearance.scheme, Scheme::default());
+        assert_eq!(loaded.appearance.scale, 150);
+        assert_eq!(
+            Appearance {
+                scale: 100,
+                ..loaded.appearance.clone()
+            },
+            Appearance::default()
+        );
         assert_eq!(loaded.chat.style, ChatStyle::Irc);
         assert!(!loaded.notifications.enabled && !loaded.notifications.sound);
         assert!(!path.with_extension("json.bak").exists());
