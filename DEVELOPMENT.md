@@ -50,8 +50,10 @@ bash macos/build.sh --run
 bash macos/build.sh --release --run
 ```
 
-Release builds use a separate credential entry from debug builds, so sign in
-once per build type.
+Debug builds keep their own credentials and their own data and settings folder
+(`Twayblade Development`, e.g. `~/Library/Application Support/Twayblade.Twayblade-Development`
+on macOS), apart from release builds and the installed app, so sign in once per
+build type. A `--release` bundle shares the installed app's accounts.
 
 Output: `target/debug/bundle/Twayblade.app`. The script uses Cargo from the
 current shell and resolves Apple signing tools in a clean environment, including
@@ -160,6 +162,7 @@ cargo run --locked -p twayblade -- --preview-invites
 cargo run --locked -p twayblade -- --preview-viewer
 cargo run --locked -p twayblade -- --preview-subspaces
 cargo run --locked -p twayblade -- --preview-large
+cargo run --locked -p twayblade -- --preview-verify-start
 ```
 
 `--preview-notification --preview-no-message-preview` shows the private “New message”

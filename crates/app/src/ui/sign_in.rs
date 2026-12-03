@@ -271,18 +271,35 @@ impl MatrixApp {
         );
         match &self.options {
             None if welcome && !signed_out => {
+                // After a failed launch restore the saved session is still
+                // there: opening it again is the main action.
+                let retry = self.restore_failed;
+                let sign_in = Button::new("start-sign-in")
+                    .icon(IconName::LogIn)
+                    .label("Sign in")
+                    .disabled(self.busy || (self.backend.is_none() && !self.preview))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.choosing_server = true;
+                        cx.notify();
+                    }));
                 form = form.child(
-                    h_flex().justify_center().child(
-                        Button::new("start-sign-in")
-                            .primary()
-                            .icon(IconName::LogIn)
-                            .label("Sign in")
-                            .disabled(self.backend.is_none() && !self.preview)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.choosing_server = true;
-                                cx.notify();
-                            })),
-                    ),
+                    h_flex()
+                        .justify_center()
+                        .gap(px(8.))
+                        .when(retry, |row| {
+                            row.child(
+                                Button::new("retry-restore")
+                                    .primary()
+                                    .icon(IconName::RefreshCw)
+                                    .label("Try Again")
+                                    .loading(self.busy)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.retry_restore(window, cx)
+                                    })),
+                            )
+                        })
+                        .child(if retry { sign_in } else { sign_in.primary() }),
                 );
             }
             None => {

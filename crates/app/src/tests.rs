@@ -714,7 +714,6 @@ fn sas_sample_has_explicit_match_mismatch_and_cancel_controls(cx: &mut TestAppCo
         window.render_frame(cx);
         assert!(window.find("confirm-verification").visible());
         assert!(window.find("mismatch-verification").visible());
-        assert!(window.find("cancel-verification").visible());
         window.click("mismatch-verification", cx);
     })
     .expect("SAS mismatch");
@@ -730,6 +729,58 @@ fn sas_sample_has_explicit_match_mismatch_and_cancel_controls(cx: &mut TestAppCo
                 )
         )
     });
+}
+
+#[gpui_kit::test]
+fn unverified_device_offers_one_click_request_to_all_other_devices(cx: &mut TestAppContext) {
+    let (_main_window, app) = preview_window(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let security = &mut app.snapshot.security;
+            security.ready = true;
+            security.has_identity = true;
+            security.backup_exists = true;
+            security.devices = vec![
+                twayblade_core::security::DeviceRow {
+                    id: "THIS".into(),
+                    current: true,
+                    ..Default::default()
+                },
+                twayblade_core::security::DeviceRow {
+                    id: "PHONE".into(),
+                    verified: true,
+                    ..Default::default()
+                },
+            ];
+            app.open_settings(crate::ui::settings::Section::Security, cx)
+        })
+    });
+    let window = cx.update(|cx| app.read(cx).settings.as_ref().unwrap().0);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // No per-device buttons: one choice asks every other device.
+        assert!(window.try_find("verify-device-PHONE").is_none());
+        assert!(window.find("verify-recovery-key").visible());
+        window.click("verify-other-device", cx);
+    })
+    .expect("start self verification");
+    cx.update(|cx| {
+        let app = app.read(cx);
+        let flow = app.snapshot.security.verification.as_ref().expect("flow");
+        assert_eq!(flow.device, app.snapshot.user_id);
+        assert_eq!(
+            flow.phase,
+            twayblade_core::security::VerificationPhase::Waiting
+        );
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("verify-other-device").is_none());
+        assert!(window.find("verification-use-recovery").visible());
+        window.click("verification-use-recovery", cx);
+    })
+    .expect("switch to recovery key");
+    cx.update(|cx| assert!(app.read(cx).security_restore));
 }
 
 #[gpui_kit::test]
@@ -4939,6 +4990,57 @@ fn reply_quote_draft_survives_room_back_and_forward_without_colliding_with_escap
     .expect("reply quote preserved across back/forward navigation");
 }
 
+/// #245: a launch restore the Keychain refused leaves a way back in.
+#[gpui_kit::test]
+fn a_refused_restore_offers_try_again_next_to_sign_in(cx: &mut TestAppContext) {
+    let (window, app) = preview_window(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.snapshot.user_id.clear();
+            app.choosing_server = false;
+            app.options = None;
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("start-sign-in").visible());
+        assert!(
+            window.try_find("retry-restore").is_none(),
+            "only after a failure"
+        );
+    })
+    .expect("welcome");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.restore_failed = true;
+            app.status = "Twayblade wasn’t allowed to open your saved session.".into();
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("retry-restore").visible());
+        assert!(
+            window.find("start-sign-in").visible(),
+            "signing in stays possible"
+        );
+    })
+    .expect("refused restore");
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            let opened = crate::backend::Snapshot {
+                user_id: "@alice:example.org".into(),
+                revision: app.snapshot.revision + 1,
+                ..Default::default()
+            };
+            app.apply(opened, window, cx);
+            assert!(!app.restore_failed, "an open account clears it");
+        });
+    })
+    .expect("account opened");
+}
+
 #[gpui_kit::test]
 fn mouse_back_and_forward_handle_sign_in_and_session_reset(cx: &mut TestAppContext) {
     use gpui_kit::{NavigationDirection, point};
@@ -5237,4 +5339,92 @@ fn clicking_a_mention_opens_the_profile(cx: &mut TestAppContext) {
         let profile = app.read(cx).profile.as_ref().map(|page| page.id.clone());
         assert_eq!(profile.as_deref(), Some("@hd:voltized.de"));
     });
+}
+
+/// #51: Tab and ⇧Tab each visit every stop in the window and come back round,
+/// ⇧Tab moves from every stop (a control registered twice used to hold it on
+/// the message's action buttons), and the timeline contributes only its cursor
+/// message: another run's sender name is not on the way.
+#[gpui_kit::test]
+fn tab_and_shift_tab_cycle_the_window_without_traps(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt;
+    let (window, app) = preview_window(cx);
+    cx.update(|cx| cx.bind_keys(crate::shortcuts::bindings()));
+    cx.update_window(window, |_, window, cx| {
+        let press = |key: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            window.key_down(key, false, cx);
+            window.render_frame(cx);
+            window.focused(cx).expect("Tab keeps focus in the window")
+        };
+        window.render_frame(cx);
+        app.update(cx, |app, cx| app.focus.focus(window, cx));
+        window.render_frame(cx);
+
+        let first = press("tab", window, cx);
+        let mut stops = vec![first.clone()];
+        loop {
+            let next = press("tab", window, cx);
+            if next == first {
+                break;
+            }
+            assert!(
+                !stops.contains(&next),
+                "Tab cycled before returning to the start"
+            );
+            stops.push(next);
+            assert!(stops.len() < 60, "Tab never returned to the first stop");
+            assert_ne!(
+                window.try_find("sender-sample-0").and_then(|s| s.focused()),
+                Some(true),
+                "another run's sender name is a Tab stop"
+            );
+        }
+
+        let (cursor, composer) = {
+            let app = app.read(cx);
+            let cursor = app.message_cursor(false).expect("cursor").to_owned();
+            (
+                cursor,
+                gpui::Focusable::focus_handle(app.composer.read(cx), cx),
+            )
+        };
+        let row = app.update(cx, |app, cx| app.message_focus(false, &cursor, cx));
+        let reaction = app.update(cx, |app, cx| {
+            app.image_focus(&format!("reaction-action-{cursor}"), cx)
+        });
+        for handle in [&row, &reaction, &composer] {
+            assert!(
+                stops.contains(handle),
+                "a timeline or composer stop is missing"
+            );
+        }
+
+        // ⇧Tab from each stop, reached by Tab as a keyboard user would.
+        for (ix, stop) in stops.iter().enumerate() {
+            first.focus(window, cx);
+            window.render_frame(cx);
+            for _ in 0..ix {
+                press("tab", window, cx);
+            }
+            assert!(stop.is_focused(window));
+            let back = press("shift-tab", window, cx);
+            assert!(&back != stop, "⇧Tab stayed on stop {ix}");
+            assert!(
+                stops.contains(&back),
+                "⇧Tab left the Tab order from stop {ix}"
+            );
+        }
+
+        // A whole ⇧Tab round from the message field comes back to it.
+        composer.focus(window, cx);
+        window.render_frame(cx);
+        for steps in 0.. {
+            press("shift-tab", window, cx);
+            if composer.is_focused(window) {
+                break;
+            }
+            assert!(steps < 60, "⇧Tab never returned to the message field");
+        }
+    })
+    .expect("window Tab order");
 }

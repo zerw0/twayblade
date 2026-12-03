@@ -626,8 +626,6 @@ impl MatrixApp {
             actions = actions.child(if active {
                 div()
                     .flex_none()
-                    .track_focus(&focus)
-                    .focus(|style| style.opacity(1.))
                     .opacity(0.)
                     .group_hover("message", |style| style.opacity(1.))
                     .when(show_actions, |view| view.opacity(1.))
@@ -657,8 +655,6 @@ impl MatrixApp {
                 .tab_stop(stops);
             actions = actions.child(if active {
                 div()
-                    .track_focus(&focus)
-                    .focus(|style| style.opacity(1.))
                     .opacity(0.)
                     .group_hover("message", |style| style.opacity(1.))
                     .when(show_actions, |view| view.opacity(1.))
@@ -688,8 +684,6 @@ impl MatrixApp {
                 .tab_stop(stops);
             actions = actions.child(if active {
                 div()
-                    .track_focus(&focus)
-                    .focus(|style| style.opacity(1.))
                     .opacity(0.)
                     .group_hover("message", |style| style.opacity(1.))
                     .when(show_actions, |view| view.opacity(1.))
@@ -718,8 +712,6 @@ impl MatrixApp {
                 .tab_stop(stops);
             actions = actions.child(if active {
                 div()
-                    .track_focus(&focus)
-                    .focus(|style| style.opacity(1.))
                     .opacity(0.)
                     .group_hover("message", |style| style.opacity(1.))
                     .when(show_actions, |view| view.opacity(1.))
@@ -1250,6 +1242,11 @@ impl MatrixApp {
         let palette = theme::palette(cx);
         let muted = cx.theme().muted_foreground;
         let first = messages[range.start].clone();
+        // A run's sender name is a control of the run, so it is a Tab stop only
+        // while the run holds the timeline's cursor (see `ui::focus`).
+        let sender_stop = messages[range.clone()]
+            .iter()
+            .any(|message| self.message_tab_stops(in_thread, &message.id));
         let outgoing = first.sender == self.snapshot.user_id;
         let previous = ix
             .checked_sub(1)
@@ -1378,6 +1375,7 @@ impl MatrixApp {
                             .text()
                             .p_0()
                             .h_auto()
+                            .tab_stop(sender_stop)
                             .accessibility_label(name.clone())
                             .child(
                                 div()
@@ -1489,6 +1487,7 @@ impl MatrixApp {
                                 .text()
                                 .p_0()
                                 .h_auto()
+                                .tab_stop(self.message_tab_stops(in_thread, &message.id))
                                 .max_w(px(120.))
                                 .accessibility_label(name.clone())
                                 .child(
@@ -1601,6 +1600,7 @@ impl MatrixApp {
                         .text()
                         .p_0()
                         .h_auto()
+                        .tab_stop(sender_stop)
                         .accessibility_label(format!("Open profile of {name}"))
                         .child(
                             div()

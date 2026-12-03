@@ -166,6 +166,7 @@ fn grid(query: &str, preferences: &Preferences) -> Grid {
     grid
 }
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct Preferences {
     pub recents: Vec<String>,
     pub tone: usize,
@@ -173,7 +174,7 @@ pub(crate) struct Preferences {
 impl Preferences {
     fn path() -> Option<PathBuf> {
         Some(
-            directories::ProjectDirs::from("", "Twayblade", "Twayblade")?
+            twayblade_platform::project_dirs()?
                 .config_dir()
                 .join("emoji.json"),
         )
@@ -188,10 +189,15 @@ impl Preferences {
         if metadata.len() > 16384 {
             return Self::default();
         }
-        let mut preferences: Self = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Self::default();
+        };
+        let Ok(mut preferences) = serde_json::from_slice::<Self>(&bytes) else {
+            // Keep an unreadable file (another version's, say) rather than
+            // overwrite it with the next pick.
+            let _ = std::fs::rename(&path, path.with_extension("json.bak"));
+            return Self::default();
+        };
         preferences.tone %= 6;
         preferences
             .recents

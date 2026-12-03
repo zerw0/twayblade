@@ -2,8 +2,8 @@
 use futures_util::future::BoxFuture;
 mod activation;
 pub use activation::{
-    LaunchActivation, acknowledge_launch, clear_launch_activation, initialize_activation,
-    launch_activations,
+    LaunchActivation, acknowledge_launch, clear_account_notifications, clear_launch_activation,
+    initialize_activation, launch_activations,
 };
 
 #[cfg(target_os = "linux")]

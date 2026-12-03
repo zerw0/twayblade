@@ -92,12 +92,16 @@ pub(crate) fn preview_line(
         PreviewBody::Image => "Image",
         PreviewBody::Video => "Video",
         PreviewBody::Audio => "Audio",
-        PreviewBody::File => "File",
+        PreviewBody::File(name) if !name.is_empty() => return prefix(preview, direct, name),
+        PreviewBody::File(_) => "File",
         PreviewBody::Location => "Location",
         PreviewBody::Sticker => "Sticker",
         PreviewBody::Poll => "Poll",
         PreviewBody::Encrypted => "Encrypted message",
         PreviewBody::Deleted => "Message deleted",
+        PreviewBody::Reaction { key, target } => {
+            return reaction_line(preview, direct, key, target.as_deref());
+        }
     };
     prefix(preview, direct, what)
 }
@@ -111,6 +115,27 @@ fn prefix(preview: &twayblade_core::activity::RoomPreview, direct: bool, text: &
         text.to_owned()
     } else {
         format!("{}: {text}", preview.sender_name)
+    }
+}
+
+/// "You reacted 👍 to “On my way”"; "Sam reacted …" in a room; "Reacted …"
+/// in a direct chat, where the room name is already the sender.
+fn reaction_line(
+    preview: &twayblade_core::activity::RoomPreview,
+    direct: bool,
+    key: &str,
+    target: Option<&str>,
+) -> String {
+    let who = if preview.own {
+        "You reacted".to_owned()
+    } else if direct {
+        "Reacted".to_owned()
+    } else {
+        format!("{} reacted", preview.sender_name)
+    };
+    match target {
+        Some(text) => format!("{who} {key} to “{text}”"),
+        None => format!("{who} {key} to a message"),
     }
 }
 
@@ -674,6 +699,30 @@ mod tests {
         assert_eq!(
             preview_line(&preview(false, PreviewBody::Image), false),
             "Sam: Image"
+        );
+        assert_eq!(
+            preview_line(&preview(true, PreviewBody::File("notes.pdf".into())), false),
+            "You: notes.pdf"
+        );
+        assert_eq!(
+            preview_line(&preview(false, PreviewBody::File(String::new())), true),
+            "File"
+        );
+        let reaction = |target: Option<&str>| PreviewBody::Reaction {
+            key: "👍".into(),
+            target: target.map(Into::into),
+        };
+        assert_eq!(
+            preview_line(&preview(true, reaction(Some("On my way"))), false),
+            "You reacted 👍 to “On my way”"
+        );
+        assert_eq!(
+            preview_line(&preview(false, reaction(Some("On my way"))), false),
+            "Sam reacted 👍 to “On my way”"
+        );
+        assert_eq!(
+            preview_line(&preview(false, reaction(None)), true),
+            "Reacted 👍 to a message"
         );
         assert_eq!(
             preview_line(&preview(false, PreviewBody::Encrypted), true),

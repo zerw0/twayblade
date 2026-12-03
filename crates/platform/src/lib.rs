@@ -28,11 +28,50 @@ const LEGACY_SERVICE: &str = if cfg!(debug_assertions) {
 };
 const ACCOUNT: &str = "active-session-v1";
 
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "Secure credential storage is unavailable or locked. Unlock your OS credential store and retry."
-)]
-pub struct SecretStoreError;
+/// The application's folders (accounts, stores, preferences). Debug builds
+/// use their own, as they use their own credential service: sharing the
+/// account list let a development run treat the installed app's accounts as
+/// missing, and an older branch's build reset the installed app's settings.
+pub fn project_dirs() -> Option<directories::ProjectDirs> {
+    let application = if cfg!(debug_assertions) {
+        "Twayblade Development"
+    } else {
+        "Twayblade"
+    };
+    directories::ProjectDirs::from("", "Twayblade", application)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SecretStoreError {
+    #[error("Secure credential storage is unavailable.")]
+    Unavailable,
+    /// The OS refused this app access to an existing credential: the user
+    /// chose Deny on the macOS Keychain prompt (shown after an update of an
+    /// ad-hoc signed build), or the keychain is locked. Retrying can succeed.
+    #[error("Access to the stored credential was denied.")]
+    Denied,
+}
+
+/// Maps a credential-store failure, separating a refused access from an
+/// unavailable store.
+fn failure(error: keyring::Error) -> SecretStoreError {
+    #[cfg(target_os = "macos")]
+    if let keyring::Error::PlatformFailure(inner) = &error
+        && let Some(status) = inner.downcast_ref::<security_framework::base::Error>()
+        && denied(status.code())
+    {
+        return SecretStoreError::Denied;
+    }
+    let _ = error;
+    SecretStoreError::Unavailable
+}
+
+/// errSecAuthFailed (Deny on the access prompt), errSecUserCanceled and
+/// errSecInteractionNotAllowed (locked keychain, no prompt possible).
+#[cfg(target_os = "macos")]
+fn denied(status: i32) -> bool {
+    matches!(status, -25293 | -128 | -25308)
+}
 
 /// A named OS credential slot. Cloning this handle never reads credentials.
 #[derive(Clone)]
@@ -75,7 +114,7 @@ impl SessionStore {
     }
 
     fn entry(&self) -> Result<keyring::Entry, SecretStoreError> {
-        keyring::Entry::new(&self.service, &self.account).map_err(|_| SecretStoreError)
+        keyring::Entry::new(&self.service, &self.account).map_err(|_| SecretStoreError::Unavailable)
     }
 
     /// Synchronous SDK session callbacks must finish persisting rotated tokens
@@ -84,7 +123,7 @@ impl SessionStore {
         match self.entry()?.get_password() {
             Ok(value) => Ok(Some(Zeroizing::new(value))),
             Err(keyring::Error::NoEntry) => self.migrate_legacy(),
-            Err(_) => Err(SecretStoreError),
+            Err(error) => Err(failure(error)),
         }
     }
 
@@ -94,11 +133,12 @@ impl SessionStore {
         let Some(legacy) = &self.legacy else {
             return Ok(None);
         };
-        let old = keyring::Entry::new(legacy, ACCOUNT).map_err(|_| SecretStoreError)?;
+        let old =
+            keyring::Entry::new(legacy, ACCOUNT).map_err(|_| SecretStoreError::Unavailable)?;
         let value = match old.get_password() {
             Ok(value) => Zeroizing::new(value),
             Err(keyring::Error::NoEntry) => return Ok(None),
-            Err(_) => return Err(SecretStoreError),
+            Err(error) => return Err(failure(error)),
         };
         self.save_sync(&value)?;
         let _ = old.delete_credential();
@@ -106,15 +146,13 @@ impl SessionStore {
     }
 
     pub fn save_sync(&self, value: &str) -> Result<(), SecretStoreError> {
-        self.entry()?
-            .set_password(value)
-            .map_err(|_| SecretStoreError)
+        self.entry()?.set_password(value).map_err(failure)
     }
 
     pub fn delete_sync(&self) -> Result<(), SecretStoreError> {
         match self.entry()?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err(SecretStoreError),
+            Err(error) => Err(failure(error)),
         }
     }
 
@@ -122,21 +160,21 @@ impl SessionStore {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.load_sync())
             .await
-            .map_err(|_| SecretStoreError)?
+            .map_err(|_| SecretStoreError::Unavailable)?
     }
 
     pub async fn save(&self, value: Zeroizing<String>) -> Result<(), SecretStoreError> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.save_sync(&value))
             .await
-            .map_err(|_| SecretStoreError)?
+            .map_err(|_| SecretStoreError::Unavailable)?
     }
 
     pub async fn delete(&self) -> Result<(), SecretStoreError> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.delete_sync())
             .await
-            .map_err(|_| SecretStoreError)?
+            .map_err(|_| SecretStoreError::Unavailable)?
     }
 }
 
@@ -175,6 +213,27 @@ pub fn system_accent() -> Option<[f32; 3]> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    #[test]
+    fn a_refused_keychain_access_is_told_apart() {
+        use super::{SecretStoreError, failure};
+        let status = |code: i32| {
+            keyring::Error::PlatformFailure(Box::new(security_framework::base::Error::from_code(
+                code,
+            )))
+        };
+        // Deny on the prompt, cancel, locked keychain.
+        for code in [-25293, -128, -25308] {
+            assert_eq!(failure(status(code)), SecretStoreError::Denied);
+        }
+        assert_eq!(failure(status(-25291)), SecretStoreError::Unavailable);
+        assert_eq!(
+            failure(keyring::Error::NoStorageAccess(Box::new(
+                security_framework::base::Error::from_code(-25294)
+            ))),
+            SecretStoreError::Unavailable
+        );
+    }
+
     #[test]
     fn native_system_accent_is_an_srgb_color() {
         let accent = super::system_accent().expect("AppKit control accent");
