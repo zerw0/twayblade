@@ -10603,6 +10603,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
  "reqwest 0.13.5",
+ "security-framework 3.7.0",
  "semver",
  "serde",
  "serde_json",

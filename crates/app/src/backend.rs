@@ -503,9 +503,16 @@ fn auth_failure(error: AuthError) -> ServiceError {
             "Sign-out could not be completed. The session has been retained; retry when connected."
         }
         AuthError::DuplicateAccount => {
-            "You are already signed in to this account. Switch to it from the account menu."
+            "This account is already saved here. Open it from the account menu, or with Try Again if it didn’t open."
         }
         AuthError::AlreadyRunning => "Twayblade is already running. Close the other window first.",
+        AuthError::CredentialDenied => {
+            if cfg!(target_os = "macos") {
+                "Twayblade wasn’t allowed to open your saved session. Choose Try Again, then Always Allow when macOS asks."
+            } else {
+                "Your saved session couldn’t be opened because access was refused. Unlock your keyring and choose Try Again."
+            }
+        }
     })
 }
 
