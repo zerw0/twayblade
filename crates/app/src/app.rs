@@ -428,6 +428,9 @@ pub(super) struct MatrixApp {
     /// The security reminder strip was dismissed for this session.
     pub security_notice_dismissed: bool,
     pub confirm_session_reset: bool,
+    /// The saved session could not be opened at launch (for example the
+    /// Keychain refused access); the sign-in screen offers Try Again.
+    pub restore_failed: bool,
     pub emoji_picker: Option<crate::ui::emoji::Picker>,
     /// Where the press that last closed the picker from outside was (see
     /// `dismiss_emoji`).
@@ -874,6 +877,7 @@ impl MatrixApp {
             security_notice_dismissed: false,
             oauth_cancel: None,
             confirm_session_reset: false,
+            restore_failed: false,
             emoji_picker: None,
             emoji_dismissed: None,
             emoji_search,
@@ -989,18 +993,23 @@ impl MatrixApp {
             let result = cx
                 .background_spawn(async {
                     let backend = Backend::new().map_err(|error| error.to_string())?;
-                    backend.restore().map_err(|error| error.to_string())?;
-                    Ok::<_, String>((backend.snapshot(), backend))
+                    // A failed restore keeps the backend: the saved session
+                    // is untouched, so the user can try again or sign in.
+                    let restored = backend.restore().map_err(|error| error.to_string());
+                    Ok::<_, String>((backend.snapshot(), backend, restored.err()))
                 })
                 .await;
             let _ = view.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok((snapshot, backend)) => {
+                    Ok((snapshot, backend, restore_error)) => {
                         this.backend = Some(backend.clone());
                         this.notification_config();
                         this.apply_media_preferences(window, cx);
-                        this.status = if snapshot.user_id.is_empty() {
+                        this.restore_failed = restore_error.is_some();
+                        this.status = if let Some(error) = restore_error {
+                            error
+                        } else if snapshot.user_id.is_empty() {
                             "Sign in to your homeserver.".into()
                         } else {
                             String::new()
@@ -1122,6 +1131,9 @@ impl MatrixApp {
         if self.started && snapshot.revision <= self.snapshot.revision {
             tracing::debug!(name: "ui_snapshot_stale", revision = snapshot.revision);
             return;
+        }
+        if !snapshot.user_id.is_empty() {
+            self.restore_failed = false;
         }
         if self.snapshot.session_state != snapshot.session_state {
             self.options = None;
@@ -1398,6 +1410,35 @@ impl MatrixApp {
                         this.status.clear();
                     }
                     Err(error) => this.status = error.to_string(),
+                }
+            },
+        );
+    }
+
+    /// Opens the saved session again after a failed launch restore (for
+    /// example after Deny on the Keychain prompt).
+    pub fn retry_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.restore_failed || self.busy || self.preview {
+            return;
+        }
+        self.busy = true;
+        self.status = "Opening secure session…".into();
+        self.job(
+            window,
+            cx,
+            |backend| backend.restore().map_err(|error| error.to_string()),
+            |this, result, _, _| {
+                this.busy = false;
+                match result {
+                    Ok(restored) => {
+                        this.restore_failed = false;
+                        this.status = if restored {
+                            String::new()
+                        } else {
+                            "Sign in to your homeserver.".into()
+                        };
+                    }
+                    Err(error) => this.status = error,
                 }
             },
         );

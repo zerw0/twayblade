@@ -272,6 +272,17 @@ pub enum AuthError {
     DuplicateAccount,
     #[error("auth_already_running")]
     AlreadyRunning,
+    /// The OS refused access to a saved session (Deny on the Keychain
+    /// prompt, or a locked keychain). Nothing was changed; retrying can work.
+    #[error("auth_credential_denied")]
+    CredentialDenied,
+}
+
+fn credential_failure(error: secrets::SecretStoreError) -> AuthError {
+    match error {
+        secrets::SecretStoreError::Denied => AuthError::CredentialDenied,
+        secrets::SecretStoreError::Unavailable => AuthError::Storage,
+    }
 }
 
 /// Held for the process lifetime: one store and credential entry per user means
@@ -414,7 +425,7 @@ impl AuthContext {
             .session_store
             .load()
             .await
-            .map_err(|_| AuthError::Storage)?
+            .map_err(credential_failure)?
         {
             let record: SavedSession =
                 serde_json::from_str(&value).map_err(|_| AuthError::Restore)?;
@@ -585,7 +596,7 @@ async fn restore_entry(
         return Err(AuthError::Restore);
     }
     let slot = context.slot(store_id);
-    let record = match slot.load().await.map_err(|_| AuthError::Storage)? {
+    let record = match slot.load().await.map_err(credential_failure)? {
         Some(value) => {
             let record: SavedSession =
                 serde_json::from_str(&value).map_err(|_| AuthError::Restore)?;

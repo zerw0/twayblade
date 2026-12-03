@@ -4990,6 +4990,57 @@ fn reply_quote_draft_survives_room_back_and_forward_without_colliding_with_escap
     .expect("reply quote preserved across back/forward navigation");
 }
 
+/// #245: a launch restore the Keychain refused leaves a way back in.
+#[gpui_kit::test]
+fn a_refused_restore_offers_try_again_next_to_sign_in(cx: &mut TestAppContext) {
+    let (window, app) = preview_window(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.snapshot.user_id.clear();
+            app.choosing_server = false;
+            app.options = None;
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("start-sign-in").visible());
+        assert!(
+            window.try_find("retry-restore").is_none(),
+            "only after a failure"
+        );
+    })
+    .expect("welcome");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.restore_failed = true;
+            app.status = "Twayblade wasn’t allowed to open your saved session.".into();
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("retry-restore").visible());
+        assert!(
+            window.find("start-sign-in").visible(),
+            "signing in stays possible"
+        );
+    })
+    .expect("refused restore");
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            let opened = crate::backend::Snapshot {
+                user_id: "@alice:example.org".into(),
+                revision: app.snapshot.revision + 1,
+                ..Default::default()
+            };
+            app.apply(opened, window, cx);
+            assert!(!app.restore_failed, "an open account clears it");
+        });
+    })
+    .expect("account opened");
+}
+
 #[gpui_kit::test]
 fn mouse_back_and_forward_handle_sign_in_and_session_reset(cx: &mut TestAppContext) {
     use gpui_kit::{NavigationDirection, point};

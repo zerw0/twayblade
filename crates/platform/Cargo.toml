@@ -27,6 +27,8 @@ tokio = { workspace = true, features = ["test-util"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 system-configuration = "=0.6.1"
 keyring = { version = "=3.6.3", features = ["apple-native"] }
+# The same version keyring uses: its Keychain errors carry the OS status.
+security-framework = "=3.7.0"
 objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 mac-usernotifications = "=0.3.1"
 block2 = "=0.6.2"
