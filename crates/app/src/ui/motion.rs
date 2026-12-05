@@ -18,6 +18,8 @@ pub(crate) const ENTER: Duration = Duration::from_millis(200);
 const RISE: f32 = 6.;
 /// Distance an entering side panel slides, in points.
 const SLIDE: f32 = 16.;
+/// Distance a changed count rolls up, in points.
+const ROLL: f32 = 9.;
 
 /// Exponential-style ease-out: quick start, gentle stop, no overshoot.
 pub(crate) fn ease_out(t: f32) -> f32 {
@@ -45,6 +47,23 @@ where
         .with_animation(id.clone(), entering(id), |element, t| {
             element.opacity(t).relative().top(px((1. - t) * RISE))
         })
+        .into_any_element()
+}
+
+/// A count's new value rolling up into place, as NumberFlow does: it rises
+/// from below the pill's edge (which clips it) and fades in. `id` names
+/// this value, so each change plays once.
+pub(crate) fn roll_in(text: String, id: impl Into<ElementId>, animate: bool) -> AnyElement {
+    let label = div().child(text);
+    if !animate || SETTLED {
+        return label.into_any_element();
+    }
+    label
+        .with_animation(
+            id,
+            Animation::new(ENTER).with_easing(ease_out),
+            |label, t| label.opacity(t).relative().top(px((1. - t) * ROLL)),
+        )
         .into_any_element()
 }
 

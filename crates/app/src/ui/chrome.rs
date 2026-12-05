@@ -378,11 +378,11 @@ impl MatrixApp {
         let badge =
             (!selected && !room.muted && (room.mentions > 0 || room.unread > 0)).then(|| {
                 if room.mentions > 0 {
-                    badge(room.mentions, cx)
+                    self.rolling_badge(&format!("mentions-{}", room.id), room.mentions, cx)
                         .bg(cx.theme().primary)
                         .text_color(cx.theme().primary_foreground)
                 } else {
-                    badge(room.unread, cx)
+                    self.rolling_badge(&format!("unread-{}", room.id), room.unread, cx)
                 }
             });
         // With previews on, a second line shows the latest message.

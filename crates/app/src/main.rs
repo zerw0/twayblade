@@ -333,6 +333,10 @@ fn main() {
                     if args.iter().any(|arg| arg == "--preview-viewer") { view.preview_viewer(window,cx); }
                     if args.iter().any(|arg| arg == "--preview-leave") { view.open_management(ui::spaces::ManageKind::LeaveRoom("general".into()),window,cx); }
                     if args.iter().any(|arg| arg == "--preview-spotlight") { view.spotlight_open = true; }
+                    if let Some(query) = args.iter().position(|arg| arg == "--preview-spotlight-query").and_then(|ix| args.get(ix + 1)) { view.spotlight_open = true; view.search.update(cx, |state, cx| state.set_value(query.clone(), window, cx)); }
+                    if args.iter().any(|arg| arg == "--preview-draft") { view.composer.update(cx, |state, cx| state.set_value("Looks good to me, ship it", window, cx)); }
+                    if args.iter().any(|arg| arg == "--preview-hover") { view.hovered_message = view.snapshot.messages.iter().find(|message| message.body.starts_with("Pushed the icon fixes")).map(|message| message.id.clone()); }
+                    if args.iter().any(|arg| arg == "--preview-toast") { window.defer(cx, |window, cx| ui::toast("Link copied", window, cx)); }
                     if args.iter().any(|arg| arg == "--preview-mention") {
                         let text = "Thanks @";
                         view.composer.update(cx, |state, cx| state.set_value(text, window, cx));

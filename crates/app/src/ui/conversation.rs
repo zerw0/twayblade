@@ -16,6 +16,21 @@ pub(crate) enum RoomLoad {
     Unavailable,
 }
 
+/// Height of the composer's one-line row: the 32 pt text field and 3 pt
+/// above and below. The leading and trailing buttons sit in columns of the
+/// same height, so their centres stay on the first line's centre, and on the
+/// last line's as the field grows.
+const COMPOSER_ROW: f32 = 38.;
+
+/// How far the composer's text field is raised so its text, not its box,
+/// sits on the buttons' centre line. GPUI Kit sizes a one-line textarea for
+/// a shorter line than the one its editor draws, so the drawn text lands
+/// below the box's centre by a share of the font size (1.5 pt to the cap
+/// centre and 2.4 pt to the x-height centre at 13 pt, measured on a capture).
+pub(crate) fn composer_text_raise(cx: &App) -> Pixels {
+    cx.theme().font_size * 0.15
+}
+
 impl MatrixApp {
     pub(crate) fn conversation_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = theme::palette(cx);
@@ -391,10 +406,13 @@ impl MatrixApp {
                 .when(self.voice_recorder.is_none(), |view| {
                     view.child(
                 v_flex()
-                    .rounded(px(9.))
+                    .id("composer-box")
+                    .test_support()
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(cx.theme().input)
                     .bg(palette.field)
+                    .shadow_xs()
                     .when(stacked, |view| view.child(self.attachment_tray(false, cx)))
                     .children(self.edit_bar(false, cx))
                     .children(self.reply_bar(cx))
@@ -402,6 +420,15 @@ impl MatrixApp {
                         h_flex()
                             .items_end()
                             .min_w_0()
+                            // More (polls, voice, stickers) leads the field, as in
+                            // Messages and Slack; quick actions trail it.
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .h(px(COMPOSER_ROW))
+                                    .pl(px(6.))
+                                    .child(self.composer_more_menu(editable, cx)),
+                            )
                             .child(
                                 self.composer_keys(div().id("composer-panel"), false, cx)
                                     // The text field binds ↑/↓ itself; take them first only when they
@@ -448,8 +475,10 @@ impl MatrixApp {
                                     ))
                                     .min_w_0()
                                     .flex_1()
-                                    .px(px(12.))
-                                    .py(px(8.))
+                                    .pl(px(4.))
+                                    .pr(px(8.))
+                                    .pt(px((COMPOSER_ROW - 32.) / 2.) - composer_text_raise(cx))
+                                    .pb(px((COMPOSER_ROW - 32.) / 2.) + composer_text_raise(cx))
                                     .child({
                                         let composer = self.composer.clone();
                                         self.selection_bar
@@ -482,10 +511,9 @@ impl MatrixApp {
                             .child(
                                 h_flex()
                                     .flex_none()
-                                    .h(px(42.))
+                                    .h(px(COMPOSER_ROW))
                                     .pr(px(6.))
                                     .gap(px(2.))
-                                    .child(self.composer_more_menu(editable, cx))
                                     .child(
                                         Button::new("attach-file")
                                             .ghost()
@@ -516,13 +544,19 @@ impl MatrixApp {
                                                 },
                                             )),
                                     )
-                                    .child(
-                                        Button::new("send")
-                                            .primary()
-                                            .h(px(26.))
-                                            .w(px(30.))
+                                    .child({
+                                        // Send takes the accent only once there is
+                                        // something to send.
+                                        let send = Button::new("send");
+                                        if empty && self.attachments.drafts.is_empty() {
+                                            send.ghost()
+                                        } else {
+                                            send.primary()
+                                        }
+                                            .h(px(28.))
+                                            .w(px(28.))
                                             .ml(px(4.))
-                                            .rounded(px(6.))
+                                            .rounded_full()
                                             .icon(IconName::Send)
                                             .accessibility_label(if editing {
                                                 "Save edit"
@@ -543,8 +577,8 @@ impl MatrixApp {
                                             )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.send(window, cx)
-                                            })),
-                                    ),
+                                            }))
+                                    }),
                             ),
                     ),
             )
@@ -595,28 +629,56 @@ impl MatrixApp {
             .map(|user| self.reader_name(user))
             .collect();
         let text = model::seen_by_line(&names)?;
-        // Clicking the line lists everyone who has read it.
+        // The readers' faces under the latest message's edge, as Element and
+        // Telegram show them; their names are in the label and the list.
+        const SHOWN: usize = 5;
+        let faces = h_flex()
+            .items_center()
+            .children(
+                latest
+                    .read_by
+                    .iter()
+                    .take(SHOWN)
+                    .enumerate()
+                    .map(|(index, user)| {
+                        let name = self.reader_name(user);
+                        div()
+                            .when(index > 0, |face| face.ml(px(-5.)))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(cx.theme().background)
+                            .child(self.avatar_image(
+                                self.member_avatar(user),
+                                user,
+                                &name,
+                                14.,
+                                7.,
+                                cx,
+                            ))
+                    }),
+            )
+            .when(latest.read_by.len() > SHOWN, |faces| {
+                faces.child(
+                    div()
+                        .pl(px(4.))
+                        .text_size(px(10.5))
+                        .child(format!("+{}", latest.read_by.len() - SHOWN)),
+                )
+            });
+        // Clicking the faces lists everyone who has read it.
         Some(
-            // Left-aligned under the composer's edge, like the typing line.
             h_flex()
                 .id("seen-by")
                 .w_full()
-                .justify_start()
+                .justify_end()
                 .min_w_0()
-                .child(
-                    self.read_by_popover(
-                        "latest",
-                        &latest.read_by,
-                        h_flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .min_w_0()
-                            .child(Icon::new(IconName::CheckCheck).size(px(12.)))
-                            .child(div().min_w_0().truncate().child(text.clone())),
-                        format!("{text}. Show everyone who has read it"),
-                        cx,
-                    ),
-                )
+                .child(self.read_by_popover(
+                    "latest",
+                    &latest.read_by,
+                    faces,
+                    format!("{text}. Show everyone who has read it"),
+                    cx,
+                ))
                 .test_support()
                 .into_any_element(),
         )

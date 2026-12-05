@@ -1,6 +1,7 @@
 //! The title-bar search as a Spotlight-style panel: with an empty field it
-//! shows the conversations you opened recently and where else to search;
-//! typing lists matching conversations, then message and public room search.
+//! shows the conversations you opened recently, where else to search and the
+//! app's commands; typing lists matching conversations and commands, then
+//! message and public room search, as a command menu (cmdk) does.
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::{
     component::{
@@ -26,6 +27,92 @@ pub(crate) enum SpotlightItem {
     SearchMessages(String),
     Explore(String),
     People,
+    Command(Command),
+}
+
+/// App commands the panel runs, each the same action as its menu item or
+/// keyboard shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    NewRoom,
+    NewDirectMessage,
+    JoinSpace,
+    RoomDetails,
+    Settings,
+    KeyboardShortcuts,
+}
+
+impl Command {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::NewRoom,
+        Self::NewDirectMessage,
+        Self::JoinSpace,
+        Self::RoomDetails,
+        Self::Settings,
+        Self::KeyboardShortcuts,
+    ];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::NewRoom => "New Room…",
+            Self::NewDirectMessage => "New Direct Message…",
+            Self::JoinSpace => "Join Space…",
+            Self::RoomDetails => "Show or Hide Room Details",
+            Self::Settings => "Settings",
+            Self::KeyboardShortcuts => "Keyboard Shortcuts",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::NewRoom => IconName::Hash,
+            Self::NewDirectMessage => IconName::MessageCirclePlus,
+            Self::JoinSpace => IconName::LayoutGrid,
+            Self::RoomDetails => IconName::PanelRight,
+            Self::Settings => IconName::Settings,
+            Self::KeyboardShortcuts => IconName::Keyboard,
+        }
+    }
+
+    fn action(self) -> Box<dyn Action> {
+        match self {
+            Self::NewRoom => Box::new(crate::app::NewRoom),
+            Self::NewDirectMessage => Box::new(crate::app::NewDirectMessage),
+            Self::JoinSpace => Box::new(crate::app::JoinSpace),
+            Self::RoomDetails => Box::new(crate::app::ToggleDetails),
+            Self::Settings => Box::new(crate::app::OpenSettings),
+            Self::KeyboardShortcuts => Box::new(crate::shortcuts::ShowKeyboardShortcuts),
+        }
+    }
+
+    /// The command's keyboard shortcut on this platform, as key caps.
+    fn keys(self) -> Option<Vec<String>> {
+        use crate::shortcuts::{Platform, SHORTCUTS, ShortcutAction};
+        let action = match self {
+            Self::NewRoom => ShortcutAction::NewRoom,
+            Self::NewDirectMessage => ShortcutAction::NewDirectMessage,
+            Self::RoomDetails => ShortcutAction::ToggleDetails,
+            Self::Settings => ShortcutAction::OpenSettings,
+            Self::KeyboardShortcuts => ShortcutAction::ShowKeyboardShortcuts,
+            Self::JoinSpace => return None,
+        };
+        SHORTCUTS
+            .iter()
+            .find(|shortcut| shortcut.action == Some(action))
+            .map(|shortcut| shortcut.keys.parts(Platform::current()))
+    }
+
+    /// Commands whose title contains every word of `query`.
+    pub(crate) fn matching(query: &str) -> Vec<Self> {
+        let query = query.to_lowercase();
+        Self::ALL
+            .into_iter()
+            .filter(|command| {
+                let title = command.title().to_lowercase();
+                query.split_whitespace().all(|word| title.contains(word))
+            })
+            .collect()
+    }
 }
 
 impl MatrixApp {
@@ -40,6 +127,7 @@ impl MatrixApp {
                 .collect();
             items.push(SpotlightItem::Explore(String::new()));
             items.push(SpotlightItem::People);
+            items.extend(Command::ALL.map(SpotlightItem::Command));
             return items;
         }
         let mut items: Vec<_> = self
@@ -47,6 +135,11 @@ impl MatrixApp {
             .into_iter()
             .map(|room| SpotlightItem::Room(room.id.clone()))
             .collect();
+        items.extend(
+            Command::matching(query)
+                .into_iter()
+                .map(SpotlightItem::Command),
+        );
         items.push(SpotlightItem::SearchMessages(query.to_owned()));
         items.push(SpotlightItem::Explore(query.to_owned()));
         items
@@ -157,6 +250,12 @@ impl MatrixApp {
                 self.close_spotlight(true, window, cx);
                 self.open_management(crate::ui::spaces::ManageKind::Dm, window, cx);
             }
+            SpotlightItem::Command(command) => {
+                self.close_spotlight(true, window, cx);
+                // After focus has returned to the window, where the actions bind.
+                let action = command.action();
+                window.defer(cx, move |window, cx| window.dispatch_action(action, cx));
+            }
         }
     }
 
@@ -225,7 +324,11 @@ impl MatrixApp {
                 .text_color(muted)
                 .child(text)
         };
-        let row = |index: usize, icon: AnyElement, title: String, detail: Option<String>| {
+        let row = |index: usize,
+                   icon: AnyElement,
+                   title: String,
+                   detail: Option<String>,
+                   keys: Option<Vec<String>>| {
             let item = items[index].clone();
             // Message search keeps its long-standing ID for tests and focus.
             let id: SharedString = if matches!(item, SpotlightItem::SearchMessages(_)) {
@@ -260,6 +363,26 @@ impl MatrixApp {
                                 .text_size(px(12.))
                                 .text_color(muted)
                                 .child(detail)
+                        }))
+                        // Its shortcut as key caps at the right edge.
+                        .children(keys.map(|keys| {
+                            h_flex().ml_auto().flex_none().gap(px(3.)).children(
+                                keys.into_iter().map(|key| {
+                                    div()
+                                        .min_w(px(18.))
+                                        .h(px(18.))
+                                        .px(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .text_size(px(10.5))
+                                        .text_color(muted)
+                                        .child(key)
+                                }),
+                            )
                         })),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -341,6 +464,7 @@ impl MatrixApp {
                             icon(IconName::Compass),
                             "Public rooms".into(),
                             None,
+                            None,
                         ))
                     }
                     SpotlightItem::People => {
@@ -348,6 +472,7 @@ impl MatrixApp {
                             index,
                             icon(IconName::CircleUser),
                             "People".into(),
+                            None,
                             None,
                         ))
                     }
@@ -363,6 +488,18 @@ impl MatrixApp {
                     .child(icon(IconName::MessageSquareText))
                     .child("Messages: type to search"),
             );
+            body = body.child(heading("Commands"));
+            for (index, item) in items.iter().enumerate() {
+                if let SpotlightItem::Command(command) = item {
+                    body = body.child(row(
+                        index,
+                        icon(command.icon()),
+                        command.title().into(),
+                        None,
+                        command.keys(),
+                    ));
+                }
+            }
         } else {
             let matches = self.spotlight_matches(&query);
             if !matches.is_empty() {
@@ -384,6 +521,24 @@ impl MatrixApp {
                             picture,
                             room.name.clone(),
                             room.topic.clone().or_else(|| room.partner.clone()),
+                            None,
+                        ));
+                    }
+                }
+            }
+            if items
+                .iter()
+                .any(|item| matches!(item, SpotlightItem::Command(_)))
+            {
+                body = body.child(heading("Commands"));
+                for (index, item) in items.iter().enumerate() {
+                    if let SpotlightItem::Command(command) = item {
+                        body = body.child(row(
+                            index,
+                            icon(command.icon()),
+                            command.title().into(),
+                            None,
+                            command.keys(),
                         ));
                     }
                 }
@@ -397,6 +552,7 @@ impl MatrixApp {
                             icon(IconName::MessageSquareText),
                             format!("Messages containing “{text}”"),
                             None,
+                            None,
                         ))
                     }
                     SpotlightItem::Explore(text) => {
@@ -404,6 +560,7 @@ impl MatrixApp {
                             index,
                             icon(IconName::Compass),
                             format!("Public rooms matching “{text}”"),
+                            None,
                             None,
                         ))
                     }

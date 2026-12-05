@@ -734,15 +734,19 @@ pub(super) fn emoji_only_count(text: &str) -> Option<usize> {
     (count > 0).then_some(count)
 }
 
+/// An attachment's size for people: "4.2 MB", or "size unknown".
+pub(super) fn attachment_size(attachment: &Attachment) -> String {
+    match attachment.size {
+        None => "size unknown".into(),
+        Some(size) if size < 1024 => format!("{size} B"),
+        Some(size) if size < 1_048_576 => format!("{:.0} KB", size as f64 / 1024.),
+        Some(size) => format!("{:.1} MB", size as f64 / 1_048_576.),
+    }
+}
+
 pub(super) fn message_text(message: &Message) -> String {
     if let Some(attachment) = &message.attachment {
-        let size = match attachment.size {
-            None => "size unknown".into(),
-            Some(size) if size < 1024 => format!("{size} B"),
-            Some(size) if size < 1_048_576 => format!("{:.0} KB", size as f64 / 1024.),
-            Some(size) => format!("{:.1} MB", size as f64 / 1_048_576.),
-        };
-        format!("{} · {size}", attachment.filename)
+        format!("{} · {}", attachment.filename, attachment_size(attachment))
     } else if message.kind == MessageKind::Emote {
         format!("{} {}", message.display_name, message.body)
     } else {

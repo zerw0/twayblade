@@ -1,4 +1,4 @@
-//! Who has read a message: the "Seen by" line and "Read" labels open a list
+//! Who has read a message: the readers' faces and "Read" labels open a list
 //! of the readers.
 use super::*;
 use gpui_kit::component::popover::Popover;
@@ -45,7 +45,12 @@ impl MatrixApp {
             .accessibility_label(accessible)
             .child(label);
         Popover::new(SharedString::from(format!("read-by-list-{key}")))
-            .anchor(Anchor::BottomLeft)
+            // The latest message's readers sit at the right edge.
+            .anchor(if key == "latest" {
+                Anchor::BottomRight
+            } else {
+                Anchor::BottomLeft
+            })
             .trigger(trigger)
             .content(move |_, _, cx| {
                 let rows = weak
