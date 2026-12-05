@@ -194,6 +194,10 @@ impl SafeFields {
                 | "session_active"
                 | "cached"
                 | "offline"
+                | "sessions"
+                | "targets"
+                | "cancel_code"
+                | "by_us"
         )
     }
 }

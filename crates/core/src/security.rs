@@ -25,6 +25,10 @@ pub struct DeviceRow {
     pub id: String,
     pub name: Option<String>,
     pub verified: bool,
+    /// Signed by the account's identity, so it can receive a request to
+    /// verify this session even while this one does not trust that identity
+    /// yet (and `verified` is still false).
+    pub signed: bool,
     pub current: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -67,6 +71,10 @@ pub enum SecurityError {
     Recovery,
     #[error("security_verification")]
     Verification,
+    /// None of the account's other sessions is signed by its identity, so a
+    /// request to "another device" would reach nobody.
+    #[error("security_no_signed_session")]
+    NoSignedSession,
     #[error("security_device_auth")]
     DeviceAuthentication,
 }
@@ -324,9 +332,42 @@ impl Security {
 
     /// Ask every other signed-in device of this account at once; whichever
     /// one accepts continues the emoji comparison.
+    ///
+    /// The SDK sends the request only to sessions signed by the account's
+    /// cross-signing identity, and sends nothing at all when there are none.
+    /// That would leave this device waiting forever, so check first.
     pub async fn request_self_verification(&self) -> Result<(), SecurityError> {
-        let own = self.client.user_id().ok_or(SecurityError::Unavailable)?;
-        self.request_user_verification(own.to_string()).await
+        let own = self
+            .client
+            .user_id()
+            .ok_or(SecurityError::Unavailable)?
+            .to_owned();
+        let encryption = self.client.encryption();
+        let identity = encryption
+            .request_user_identity(&own)
+            .await
+            .map_err(|_| SecurityError::Unavailable)?
+            .ok_or(SecurityError::Verification)?;
+        let devices = encryption
+            .get_user_devices(&own)
+            .await
+            .map_err(|_| SecurityError::Unavailable)?;
+        let current = self.client.device_id();
+        let (mut sessions, mut targets) = (0u64, 0u64);
+        for device in devices.devices() {
+            if Some(device.device_id()) == current {
+                continue;
+            }
+            sessions += 1;
+            if device.is_cross_signed_by_owner() {
+                targets += 1;
+            }
+        }
+        tracing::info!(sessions, targets, "self-verification request");
+        if targets == 0 {
+            return Err(SecurityError::NoSignedSession);
+        }
+        self.start_request(identity).await
     }
 
     /// Verify another user's identity (SAS emoji), shown in the same flow UI.
@@ -340,6 +381,24 @@ impl Security {
             .await
             .map_err(|_| SecurityError::Unavailable)?
             .ok_or(SecurityError::Verification)?;
+        self.start_request(identity).await
+    }
+
+    async fn start_request(
+        &self,
+        identity: matrix_sdk::encryption::identities::UserIdentity,
+    ) -> Result<(), SecurityError> {
+        // An unanswered request of ours would keep the new one from being
+        // tracked (`set_request` ignores requests while one is in progress),
+        // so the screen would show the old one. Withdraw it first.
+        let stale = self.flow.lock().ok().and_then(|flow| {
+            flow.request
+                .clone()
+                .filter(|old| old.we_started() && !old.is_done() && !old.is_cancelled())
+        });
+        if let Some(stale) = stale {
+            let _ = stale.cancel().await;
+        }
         let request = identity
             .request_verification_with_methods(vec![VerificationMethod::SasV1])
             .await
@@ -520,7 +579,13 @@ async fn refresh(
             current: client.device_id() == Some(&device.device_id),
             id: device.device_id.to_string(),
             name: device.display_name,
-            verified: crypto.is_some_and(|device| device.is_verified()),
+            // Cross-signing only: a session trusted just locally (after an
+            // emoji check this device could not sign) cannot vouch for, or
+            // receive a request to verify, any other session.
+            verified: crypto
+                .as_ref()
+                .is_some_and(|device| device.is_verified_with_cross_signing()),
+            signed: crypto.is_some_and(|device| device.is_cross_signed_by_owner()),
         });
     }
     rows.sort_by(|a, b| b.current.cmp(&a.current).then(a.id.cmp(&b.id)));
@@ -555,6 +620,26 @@ async fn refresh(
         view.devices = rows;
     });
     Ok(())
+}
+
+/// Diagnostics keep only numbers, so the cancel reason is logged as a code:
+/// 1 timeout, 2 user, 3 another device accepted, 4 unknown method,
+/// 5 mismatch, 9 anything else (including client-specific codes).
+fn log_cancel(info: &matrix_sdk::encryption::verification::CancelInfo) {
+    use matrix_sdk::ruma::events::key::verification::cancel::CancelCode;
+    let cancel_code: u64 = match info.cancel_code() {
+        CancelCode::Timeout => 1,
+        CancelCode::User => 2,
+        CancelCode::Accepted => 3,
+        CancelCode::UnknownMethod => 4,
+        CancelCode::MismatchedSas | CancelCode::MismatchedCommitment => 5,
+        _ => 9,
+    };
+    tracing::info!(
+        cancel_code,
+        by_us = info.cancelled_by_us(),
+        "verification cancelled"
+    );
 }
 
 fn set_request(
@@ -602,6 +687,7 @@ fn set_request(
         loop {
             match state {
                 VerificationRequestState::Ready { .. } if request.we_started() => {
+                    tracing::info!("verification request accepted");
                     let _ = request.start_sas().await;
                 }
                 VerificationRequestState::Transitioned {
@@ -619,7 +705,8 @@ fn set_request(
                     after_verification(&client, &updates).await;
                     return;
                 }
-                VerificationRequestState::Cancelled(_) => {
+                VerificationRequestState::Cancelled(info) => {
+                    log_cancel(&info);
                     publish_phase(&updates, request.flow_id(), VerificationPhase::Cancelled);
                     return;
                 }
@@ -656,7 +743,10 @@ async fn watch_sas(
                 .unwrap_or(VerificationPhase::Waiting),
             SasState::Confirmed => VerificationPhase::Confirmed,
             SasState::Done { .. } => VerificationPhase::Done,
-            SasState::Cancelled(_) => VerificationPhase::Cancelled,
+            SasState::Cancelled(ref info) => {
+                log_cancel(info);
+                VerificationPhase::Cancelled
+            }
             _ => VerificationPhase::Waiting,
         };
         let done = phase == VerificationPhase::Done;

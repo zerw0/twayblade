@@ -449,7 +449,11 @@ impl MatrixApp {
     fn verification_choices(&self, cx: &mut Context<Self>) -> AnyElement {
         let security = &self.snapshot.security;
         let muted = cx.theme().muted_foreground;
-        let others = security.devices.iter().any(|device| !device.current);
+        // Only signed sessions receive the request; see `request_self_verification`.
+        let others = security
+            .devices
+            .iter()
+            .any(|device| !device.current && device.signed);
         let cancelled = security
             .verification
             .as_ref()
