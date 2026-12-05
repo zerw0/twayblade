@@ -60,9 +60,15 @@ impl MatrixApp {
             unread,
         } = tile;
         let palette = theme::palette(cx);
-        let (bg, fg) = match fill {
-            Some(fill) => (fill, palette.on_avatar),
-            None => (cx.theme().secondary, cx.theme().foreground),
+        // The selected space shows its colour in full; the others a tint of it
+        // with the initials in that colour, as the sidebar's room tiles do.
+        let (bg, fg) = match (fill, selected) {
+            (Some(fill), true) => (fill, palette.on_avatar),
+            (Some(fill), false) => (
+                fill.opacity(if cx.theme().is_dark() { 0.26 } else { 0.16 }),
+                crate::theme::avatar_text_color(space.as_deref().unwrap_or_default(), cx),
+            ),
+            (None, _) => (cx.theme().secondary, cx.theme().foreground),
         };
         let element_id = SharedString::from(match &space {
             Some(id) => format!("space-{id}"),
@@ -79,8 +85,8 @@ impl MatrixApp {
             (false, true) => format!("{name}, {unread} unread"),
             (false, false) => name,
         };
-        // A bar on the rail's left edge marks the selection (tall) or unread (short),
-        // and the tile itself never changes shape.
+        // A pill just inside the rail's left edge marks the selection (tall) or
+        // unread (short); inset, so the window's edge never clips it.
         let bar = if selected {
             24.
         } else if unread > 0 {
@@ -96,11 +102,11 @@ impl MatrixApp {
             .child(
                 div()
                     .absolute()
-                    .left_0()
+                    .left(px(4.))
                     .top(px((36. - bar) / 2.))
                     .w(px(3.))
                     .h(px(bar))
-                    .rounded_r(px(3.))
+                    .rounded_full()
                     .bg(cx.theme().foreground),
             )
             .child(
@@ -127,7 +133,6 @@ impl MatrixApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(!selected, |tile| tile.opacity(0.85))
                             .child(content),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -445,7 +450,6 @@ impl MatrixApp {
                     .gap(px(if two_lines { 10. } else { 8. }))
                     .rounded(px(6.))
                     .when(selected, |row| row.bg(palette.selection))
-                    .when(room.muted && !selected, |row| row.opacity(0.55))
                     .text_color(cx.theme().foreground)
                     .child(icon)
                     .child(
@@ -460,6 +464,9 @@ impl MatrixApp {
                                     .when(unread || selected, |name| {
                                         name.font_weight(FontWeight::SEMIBOLD)
                                     })
+                                    // Muted rooms step back in colour, not by
+                                    // fading, so the name stays readable.
+                                    .when(room.muted && !selected, |name| name.text_color(muted))
                                     .child(room.name.clone()),
                             )
                             .when(two_lines, |column| {
@@ -479,7 +486,15 @@ impl MatrixApp {
                                 )
                             }),
                     )
-                    .children(badge),
+                    .children(badge)
+                    .when(room.muted, |row| {
+                        row.child(
+                            Icon::new(IconName::BellOff)
+                                .flex_none()
+                                .size(px(12.))
+                                .text_color(muted),
+                        )
+                    }),
                 SharedString::from(format!("room-hover-{}", room.id)),
                 hovered && !selected,
                 leaving && !selected,

@@ -3234,6 +3234,14 @@ fn call_focus_button_toggles_one_person_large(cx: &mut TestAppContext) {
     cx.update(|cx| app.update(cx, |app, _| app.preview_call("--preview-call-group")));
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
+        // A tile's controls show with the pointer over it.
+        assert!(
+            !window
+                .find("call-focus-@alex:preview.invalid-PREVIEW")
+                .visible()
+        );
+        window.hover("call-tile-@alex:preview.invalid-PREVIEW", cx);
+        window.render_frame(cx);
         window.click("call-focus-@alex:preview.invalid-PREVIEW", cx);
     })
     .expect("focus a participant");
@@ -3309,6 +3317,8 @@ fn volume_menu_belongs_to_other_people_and_shows_local_playback(cx: &mut TestApp
         );
     });
     cx.update_window(window, |_, window, cx| {
+        window.hover("call-tile-@alex:preview.invalid-PREVIEW", cx);
+        window.render_frame(cx);
         window.click("call-more-@alex:preview.invalid:PREVIEW", cx);
     })
     .expect("open the menu");
@@ -5655,6 +5665,59 @@ fn scrolled_up_timeline_shows_the_day_and_new_count(cx: &mut TestAppContext) {
                 .find_by_label("Jump to latest, 3 new messages")
                 .visible()
         );
+    })
+    .unwrap();
+}
+
+/// Three or more membership changes in a row fold into one line that opens
+/// to show each change.
+#[gpui_kit::test]
+fn membership_runs_fold_and_unfold(cx: &mut TestAppContext) {
+    use twayblade_core::conversation::{Membership, MembershipKind};
+    let (window, app) = preview_window(cx);
+    let first = cx
+        .update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let mut snapshot = app.snapshot.clone();
+                let at = snapshot.messages.len();
+                for (ix, (user, name)) in [("@a", "Ana"), ("@b", "Bo"), ("@c", "Cy")]
+                    .iter()
+                    .enumerate()
+                {
+                    let mut message = snapshot.messages[0].clone();
+                    message.id = format!("join-{ix}");
+                    message.event_id = Some(format!("$join-{ix}"));
+                    message.kind = crate::backend::MessageKind::Membership;
+                    message.reactions.clear();
+                    message.thread_replies = 0;
+                    message.reply = None;
+                    message.membership = Some(Membership {
+                        kind: MembershipKind::Joined,
+                        target: (*user).into(),
+                        target_name: (*name).into(),
+                    });
+                    snapshot.messages.insert(at, message);
+                }
+                snapshot.revision += 1;
+                app.apply(snapshot, window, cx);
+            });
+            window.render_frame(cx);
+            app.read(cx)
+                .snapshot
+                .messages
+                .iter()
+                .find(|m| m.id.starts_with("join-"))
+                .map(|m| m.id.clone())
+                .unwrap()
+        })
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        let summary = gpui_kit::SharedString::from(format!("membership-summary-{first}"));
+        assert!(window.find(summary.clone()).visible());
+        assert!(window.try_find("message-row-join-1").is_none());
+        window.click(summary, cx);
+        window.render_frame(cx);
+        assert!(window.find("message-row-join-1").visible());
     })
     .unwrap();
 }

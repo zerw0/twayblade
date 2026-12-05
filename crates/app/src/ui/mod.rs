@@ -275,7 +275,7 @@ impl Render for MatrixApp {
             self.scroller
                 .update(cx, |state, cx| state.scroll_to_item(ix, cx));
         }
-        // "Write to # General" names the destination, as Slack does.
+        // "Message #General" names the destination, as Slack does.
         let placeholder: SharedString = self
             .snapshot
             .rooms
@@ -285,7 +285,7 @@ impl Render for MatrixApp {
                 if room.direct {
                     format!("Message {}", room.name)
                 } else {
-                    format!("Write to # {}", room.name)
+                    format!("Message #{}", room.name)
                 }
             })
             .unwrap_or_else(|| "Message".into())

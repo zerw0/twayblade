@@ -341,6 +341,8 @@ pub(super) struct MatrixApp {
     pub hovered_toolbar: Option<String>,
     /// Sample data only: show the shown room as still loading.
     pub preview_room_loading: bool,
+    /// Folded membership runs the reader opened, by their first message.
+    pub expanded_memberships: std::collections::HashSet<String>,
     /// Each sidebar badge's last count and when it changed, so a new count
     /// rolls into place once (ui::rolling_badge).
     pub badge_counts: std::cell::RefCell<HashMap<String, (u64, Option<std::time::Instant>)>>,
@@ -821,6 +823,7 @@ impl MatrixApp {
             hovered_message: None,
             hovered_toolbar: None,
             preview_room_loading: false,
+            expanded_memberships: Default::default(),
             badge_counts: Default::default(),
             swipe: Default::default(),
             voice_recorder: None,

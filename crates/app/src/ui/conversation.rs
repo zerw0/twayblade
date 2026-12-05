@@ -20,7 +20,7 @@ pub(crate) enum RoomLoad {
 /// above and below. The leading and trailing buttons sit in columns of the
 /// same height, so their centres stay on the first line's centre, and on the
 /// last line's as the field grows.
-const COMPOSER_ROW: f32 = 38.;
+pub(crate) const COMPOSER_ROW: f32 = 38.;
 
 /// How far the composer's text field is raised so its text, not its box,
 /// sits on the buttons' centre line. GPUI Kit sizes a one-line textarea for
@@ -249,7 +249,9 @@ impl MatrixApp {
             self.timeline_skeleton(cx)
         } else if self.groups.is_empty() && load != RoomLoad::Ready {
             self.room_load_error(load, cx)
-        } else if voice_channel || self.groups.is_empty() {
+        } else if self.groups.is_empty() && !voice_channel {
+            self.room_intro(&room, cx)
+        } else if voice_channel {
             v_flex()
                 .flex_1()
                 .min_h_0()
@@ -263,15 +265,13 @@ impl MatrixApp {
                         .child(room.name.clone()),
                 )
                 // Minimal placeholder reusing the existing empty-state layout.
-                .child(div().text_color(muted).child(if voice_channel {
+                .child(div().text_color(muted).child(
                     if self.live_call().is_some_and(|call| call.room_id == room.id) {
                         "Audio only."
                     } else {
                         "Join voice to start talking."
-                    }
-                } else {
-                    "No messages yet."
-                }))
+                    },
+                ))
                 .into_any_element()
         } else {
             let weak = cx.weak_entity();
@@ -364,7 +364,9 @@ impl MatrixApp {
                 }))
                 .child(
                     div()
-                        .h(px(18.))
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
                         .pl(px(4.))
                         .text_size(px(11.))
                         .text_color(muted)
@@ -655,7 +657,7 @@ impl MatrixApp {
                     .map(|(index, user)| {
                         let name = self.reader_name(user);
                         div()
-                            .when(index > 0, |face| face.ml(px(-5.)))
+                            .when(index > 0, |face| face.ml(px(-6.)))
                             .rounded_full()
                             .border_2()
                             .border_color(cx.theme().background)
@@ -663,8 +665,8 @@ impl MatrixApp {
                                 self.member_avatar(user),
                                 user,
                                 &name,
-                                14.,
-                                7.,
+                                18.,
+                                9.,
                                 cx,
                             ))
                     }),
@@ -694,6 +696,123 @@ impl MatrixApp {
                 .test_support()
                 .into_any_element(),
         )
+    }
+
+    /// The start of an empty conversation: what it is and the first things
+    /// to do there, as Slack's channel intro, instead of "No messages yet."
+    fn room_intro(&self, room: &Room, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let picture = if room.direct || room.avatar.is_some() {
+            self.avatar_image(room.avatar.as_deref(), &room.id, &room.name, 56., 28., cx)
+                .text_size(px(22.))
+                .into_any_element()
+        } else {
+            div()
+                .size(px(56.))
+                .rounded(px(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(
+                    crate::theme::avatar_color(&room.id).opacity(if cx.theme().is_dark() {
+                        0.24
+                    } else {
+                        0.14
+                    }),
+                )
+                .child(
+                    Icon::new(if room.public {
+                        IconName::Hash
+                    } else {
+                        IconName::Lock
+                    })
+                    .size(px(26.))
+                    .text_color(crate::theme::avatar_text_color(&room.id, cx)),
+                )
+                .into_any_element()
+        };
+        let (title, line) = if room.direct {
+            (
+                room.name.clone(),
+                format!("This is the start of your conversation with {}.", room.name),
+            )
+        } else {
+            (
+                format!("Welcome to #{}", room.name),
+                format!("This is the start of #{}.", room.name),
+            )
+        };
+        let invite_room = room.id.clone();
+        v_flex()
+            .id("room-intro")
+            .role(Role::Group)
+            .aria_label(title.clone())
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .justify_end()
+            .px(px(24.))
+            .pb(px(20.))
+            .gap(px(8.))
+            .child(picture)
+            .child(
+                div()
+                    .pt(px(4.))
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(title),
+            )
+            .child(div().max_w(px(520.)).text_color(muted).child(line))
+            .children(
+                room.topic
+                    .clone()
+                    .filter(|topic| !topic.trim().is_empty())
+                    .map(|topic| div().max_w(px(520.)).child(topic)),
+            )
+            .when(room.encrypted, |intro| {
+                intro.child(
+                    h_flex()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(muted)
+                        .child(Icon::new(IconName::Lock).size(px(12.)))
+                        .child("Messages here are end-to-end encrypted."),
+                )
+            })
+            .child(
+                h_flex()
+                    .pt(px(6.))
+                    .gap(px(8.))
+                    .when(!room.direct, |row| {
+                        row.child(
+                            Button::new("intro-invite")
+                                .outline()
+                                .small()
+                                .icon(IconName::UserPlus)
+                                .label("Invite People")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_management(
+                                        crate::ui::spaces::ManageKind::InviteMember(
+                                            invite_room.clone(),
+                                        ),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("intro-details")
+                            .outline()
+                            .small()
+                            .icon(IconName::PanelRight)
+                            .label(if room.direct { "Profile" } else { "Room Info" })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_details(window, cx)),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Message-shaped placeholders while a room's first page loads, in the

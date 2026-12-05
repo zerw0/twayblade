@@ -336,6 +336,7 @@ fn main() {
                     if let Some(query) = args.iter().position(|arg| arg == "--preview-spotlight-query").and_then(|ix| args.get(ix + 1)) { view.spotlight_open = true; view.search.update(cx, |state, cx| state.set_value(query.clone(), window, cx)); }
                     if args.iter().any(|arg| arg == "--preview-draft") { view.composer.update(cx, |state, cx| state.set_value("Looks good to me, ship it", window, cx)); }
                     if args.iter().any(|arg| arg == "--preview-scrolled") { if let Some(room) = view.snapshot.rooms.iter_mut().find(|room| room.id == view.snapshot.selected_room) { room.unread = 3; } let scroller = view.scroller.clone(); window.defer(cx, move |_, cx| scroller.update(cx, |state, cx| { state.scroll_to_item(2, cx); })); }
+                    if args.iter().any(|arg| arg == "--preview-empty") { view.snapshot.messages.clear(); view.groups.clear(); }
                     if args.iter().any(|arg| arg == "--preview-loading") { view.preview_room_loading = true; view.groups.clear(); }
                     if args.iter().any(|arg| arg == "--preview-hover") { view.hovered_message = view.snapshot.messages.iter().find(|message| message.body.starts_with("Pushed the icon fixes")).map(|message| message.id.clone()); }
                     if args.iter().any(|arg| arg == "--preview-toast") { window.defer(cx, |window, cx| ui::toast("Link copied", window, cx)); }
