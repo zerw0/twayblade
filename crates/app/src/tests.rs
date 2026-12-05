@@ -748,7 +748,7 @@ fn unverified_device_offers_one_click_request_to_all_other_devices(cx: &mut Test
                 },
                 twayblade_core::security::DeviceRow {
                     id: "PHONE".into(),
-                    verified: true,
+                    signed: true,
                     ..Default::default()
                 },
             ];
@@ -781,6 +781,40 @@ fn unverified_device_offers_one_click_request_to_all_other_devices(cx: &mut Test
     })
     .expect("switch to recovery key");
     cx.update(|cx| assert!(app.read(cx).security_restore));
+}
+
+#[gpui_kit::test]
+fn other_device_choice_needs_a_signed_session(cx: &mut TestAppContext) {
+    // The SDK sends a self-verification request only to sessions signed by
+    // the account's identity; offering it with none would wait forever.
+    let (_main_window, app) = preview_window(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let security = &mut app.snapshot.security;
+            security.ready = true;
+            security.has_identity = true;
+            security.backup_exists = true;
+            security.devices = vec![
+                twayblade_core::security::DeviceRow {
+                    id: "THIS".into(),
+                    current: true,
+                    ..Default::default()
+                },
+                twayblade_core::security::DeviceRow {
+                    id: "OLD".into(),
+                    ..Default::default()
+                },
+            ];
+            app.open_settings(crate::ui::settings::Section::Security, cx)
+        })
+    });
+    let window = cx.update(|cx| app.read(cx).settings.as_ref().unwrap().0);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("verify-other-device").is_none());
+        assert!(window.find("verify-recovery-key").visible());
+    })
+    .expect("render choices");
 }
 
 #[gpui_kit::test]

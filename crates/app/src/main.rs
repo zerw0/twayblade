@@ -267,8 +267,8 @@ fn main() {
                         view.snapshot.security.has_identity = true;
                         view.snapshot.security.backup_exists = true;
                         view.snapshot.security.devices = vec![
-                            twayblade_core::security::DeviceRow { id: "SAMPLEMAC".into(), name: Some("Twayblade on this Mac".into()), verified: false, current: true },
-                            twayblade_core::security::DeviceRow { id: "SAMPLEPHONE".into(), name: Some("Sample phone".into()), verified: true, current: false },
+                            twayblade_core::security::DeviceRow { id: "SAMPLEMAC".into(), name: Some("Twayblade on this Mac".into()), verified: false, signed: false, current: true },
+                            twayblade_core::security::DeviceRow { id: "SAMPLEPHONE".into(), name: Some("Sample phone".into()), verified: true, signed: true, current: false },
                         ];
                         if args.iter().any(|arg| arg == "--preview-verify") {
                             view.snapshot.security.verification = Some(twayblade_core::security::VerificationView { flow: "sample".into(), device: "Sample second device".into(), incoming: false, phase: twayblade_core::security::VerificationPhase::Emojis([("🐶", "Dog"), ("🌳", "Tree"), ("🚀", "Rocket"), ("🎸", "Guitar"), ("🍎", "Apple"), ("🔔", "Bell"), ("🦋", "Butterfly")].into_iter().map(|(symbol, name)| (symbol.into(), name.into())).collect()) });
