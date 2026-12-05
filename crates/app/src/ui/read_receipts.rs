@@ -37,7 +37,8 @@ impl MatrixApp {
         let trigger = Button::new(SharedString::from(format!("read-by-{key}")))
             .ghost()
             .compact()
-            .h(px(18.))
+            // The latest message's readers are faces, taller than a label.
+            .h(px(if key == "latest" { 22. } else { 18. }))
             .px(px(4.))
             .rounded(px(4.))
             .text_size(px(11.))

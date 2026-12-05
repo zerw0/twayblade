@@ -6,6 +6,8 @@ const STICKER: f32 = 160.;
 /// Width of the leading time column ("23:59" at 11 pt) and the gap after it.
 const TIME_COLUMN: f32 = 38.;
 const TIME_COLUMN_GAP: f32 = 10.;
+/// Runs of this many membership changes or more fold into one line.
+const MEMBERSHIP_FOLD: usize = 3;
 /// Bubble corners: the outer radius, and the tighter radius where two
 /// bubbles of one run meet on the sender's side.
 const BUBBLE_RADIUS: f32 = 18.;
@@ -1024,10 +1026,28 @@ impl MatrixApp {
                 let chip = Button::new(SharedString::from(format!("reaction-{}-{}", id, key)))
                     .outline()
                     .xsmall()
-                    .h(px(22.))
-                    .px(px(7.))
-                    .rounded(px(11.))
-                    .label(format!("{} {}", key, reaction.count))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(12.))
+                    // The emoji at a size where its shape reads (at the label
+                    // size 👀 looked like "99"), the count at label size.
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .line_height(px(18.))
+                                    .child(key.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(reaction.count.to_string()),
+                            ),
+                    )
                     .selected(reaction.mine)
                     .toggled(reaction.mine)
                     .tab_stop(stops)
@@ -1047,7 +1067,7 @@ impl MatrixApp {
                     }));
                 chips = chips.child(if tucked {
                     div()
-                        .rounded(px(13.))
+                        .rounded(px(14.))
                         .p(px(2.))
                         .bg(cx.theme().background)
                         // Your own reaction keeps its selected fill.
@@ -1157,6 +1177,25 @@ impl MatrixApp {
             )))
             .w_full()
             .relative()
+            // Minimal marks the message its floating toolbar acts on with a
+            // faint fill reaching a little past the text (IRC lines have their
+            // own); Bubbles has the bubble itself.
+            .when(
+                active && self.preferences.chat.style == ChatStyle::Minimal,
+                |view| {
+                    // First child, so it paints beneath the message.
+                    view.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(-6.))
+                            .right(px(-6.))
+                            .rounded(px(6.))
+                            .bg(cx.theme().secondary.opacity(0.5)),
+                    )
+                },
+            )
             .when(swipeable, |view| {
                 view.on_hover(cx.listener(move |this, hovered: &bool, _, _| {
                     if *hovered {
@@ -1475,6 +1514,48 @@ impl MatrixApp {
             .into_any_element()
     }
 
+    /// A folded run of membership changes as one line ("Robin, Sam and 2
+    /// others joined · Kai left"); clicking it lists each change.
+    fn membership_summary_line(
+        &self,
+        run: &[crate::backend::Message],
+        in_thread: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let first = run[0].id.clone();
+        let text = membership_summary(run, &self.snapshot.user_id);
+        let last = run.last().expect("a run has messages");
+        Button::new(SharedString::from(format!("membership-summary-{first}")))
+            .text()
+            .h_auto()
+            .p_0()
+            .w_full()
+            .justify_start()
+            .accessibility_label(format!("{text}. Show each change"))
+            .tooltip("Show Each Change")
+            .child(
+                h_flex()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(self.membership_indent()))
+                    .py(px(1.))
+                    .gap(px(6.))
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(div().min_w_0().truncate().child(text))
+                    .child(Icon::new(IconName::ChevronDown).size(px(12.)))
+                    // The run's last change may be the latest event; it still
+                    // reports being seen for the read receipt.
+                    .children(self.latest_visibility(last, in_thread, cx)),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.expanded_memberships.insert(first.clone());
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     /// Left inset of message text: the avatar gutter in Minimal, the time and
     /// name columns in IRC, the avatar plus the sender-name inset in Bubbles.
     fn membership_indent(&self) -> f32 {
@@ -1607,10 +1688,32 @@ impl MatrixApp {
                     .test_support(),
             );
         }
-        // Membership changes: quiet lines, no avatar or name header.
+        // Membership changes: quiet lines, no avatar or name header. A run of
+        // three or more folds into one summary line until it is opened.
         if first.kind == MessageKind::Membership {
-            for message in &messages[range] {
+            let run = &messages[range];
+            if run.len() >= MEMBERSHIP_FOLD && !self.expanded_memberships.contains(&first.id) {
+                return group
+                    .child(self.membership_summary_line(run, in_thread, cx))
+                    .into_any_element();
+            }
+            for message in run {
                 group = group.child(self.membership_line(message, in_thread, cx));
+            }
+            if run.len() >= MEMBERSHIP_FOLD {
+                let id = first.id.clone();
+                group = group.child(
+                    div().pl(px(self.membership_indent())).child(
+                        Button::new(SharedString::from(format!("membership-fold-{}", first.id)))
+                            .text()
+                            .xsmall()
+                            .label("Show less")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.expanded_memberships.remove(&id);
+                                cx.notify();
+                            })),
+                    ),
+                );
             }
             return group.into_any_element();
         }
@@ -1975,6 +2078,71 @@ pub(crate) fn membership_text(message: &crate::backend::Message, own_user: &str)
     }
 }
 
+/// One line for a run of membership changes: names per kind of change, two
+/// at most before "and N others", the kinds joined with " · ".
+pub(crate) fn membership_summary(run: &[crate::backend::Message], own_user: &str) -> String {
+    use twayblade_core::conversation::MembershipKind::*;
+    let mut joined: Vec<String> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+    let mut invited: Vec<String> = Vec::new();
+    let mut other = 0usize;
+    for message in run {
+        let Some(change) = &message.membership else {
+            continue;
+        };
+        let name = if change.target == own_user {
+            "You".to_owned()
+        } else {
+            change.target_name.clone()
+        };
+        let bucket = match change.kind {
+            Joined | InvitationAccepted | KnockAccepted => &mut joined,
+            Left => &mut left,
+            Invited => &mut invited,
+            _ => {
+                other += 1;
+                continue;
+            }
+        };
+        if !bucket.contains(&name) {
+            bucket.push(name);
+        }
+    }
+    let names = |names: &[String]| match names {
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, rest @ ..] => format!(
+            "{a}, {b} and {} other{}",
+            rest.len(),
+            if rest.len() == 1 { "" } else { "s" }
+        ),
+        [] => String::new(),
+    };
+    let mut parts = Vec::new();
+    if !joined.is_empty() {
+        parts.push(format!("{} joined", names(&joined)));
+    }
+    if !left.is_empty() {
+        parts.push(format!("{} left", names(&left)));
+    }
+    if !invited.is_empty() {
+        // The people invited, not who invited them.
+        let one = invited.len() == 1 && invited[0] != "You";
+        parts.push(format!(
+            "{} {} invited",
+            names(&invited),
+            if one { "was" } else { "were" }
+        ));
+    }
+    if other > 0 {
+        parts.push(format!(
+            "{other} other change{}",
+            if other == 1 { "" } else { "s" }
+        ));
+    }
+    parts.join(" · ")
+}
+
 /// What a screen reader announces for one message: who, when, what, and its
 /// state. Uses the same text the row shows; nothing is logged.
 pub(crate) fn accessible_message(message: &crate::backend::Message, own_user: &str) -> String {
@@ -2107,6 +2275,39 @@ mod tests {
         assert_eq!(delivery_opacity(DeliveryState::Sent), 1.0);
         assert_eq!(delivery_opacity(DeliveryState::Remote), 1.0);
     }
+    #[test]
+    fn folded_membership_runs_summarise_by_kind() {
+        use twayblade_core::conversation::{Membership, MembershipKind::*};
+        let change = |kind, target: &str, name: &str| crate::backend::Message {
+            kind: MessageKind::Membership,
+            membership: Some(Membership {
+                kind,
+                target: target.into(),
+                target_name: name.into(),
+            }),
+            ..Default::default()
+        };
+        let me = "@me:example.org";
+        let run = [
+            change(Joined, "@robin", "Robin"),
+            change(Joined, "@sam", "Sam"),
+            change(Joined, "@kai", "Kai"),
+            change(Joined, "@robin", "Robin"),
+            change(InvitationAccepted, "@mira", "Mira"),
+            change(Left, "@alex", "Alex"),
+            change(Invited, me, "Me"),
+            change(Kicked, "@zed", "Zed"),
+        ];
+        assert_eq!(
+            super::membership_summary(&run, me),
+            "Robin, Sam and 2 others joined · Alex left · You were invited · 1 other change"
+        );
+        assert_eq!(
+            super::membership_summary(&run[..2], me),
+            "Robin and Sam joined"
+        );
+    }
+
     #[test]
     fn membership_lines_name_who_did_what() {
         use twayblade_core::conversation::{Membership, MembershipKind};

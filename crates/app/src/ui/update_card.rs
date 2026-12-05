@@ -1,7 +1,8 @@
 //! A card in the window's lower-left corner while a newer release is
 //! available, so nobody has to open Settings to find out (#56). It offers
 //! the next step in place (download, then open the installer) and hides for
-//! that version when closed; the title-bar notice and Settings › General
+//! that version when closed (kept in preferences, so across launches); the
+//! title-bar notice and Settings › General
 //! stay as the way back to it.
 use super::*;
 use crate::backend::UpdateDownload;
@@ -14,7 +15,7 @@ impl MatrixApp {
             .available
             .as_ref()
             .filter(|_| updater.phase == Phase::Available)?;
-        if self.dismissed_update.as_deref() == Some(available.version.as_str()) {
+        if self.preferences.notices.hidden_update.as_deref() == Some(available.version.as_str()) {
             return None;
         }
         let version = available.version.clone();
@@ -159,8 +160,10 @@ impl MatrixApp {
                                         .icon(IconName::Close)
                                         .accessibility_label("Hide until the next version")
                                         .tooltip("Hide Until the Next Version")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.dismissed_update = Some(dismiss.clone());
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.preferences.notices.hidden_update =
+                                                Some(dismiss.clone());
+                                            this.save_preferences(window, cx);
                                             cx.notify();
                                         })),
                                 ),

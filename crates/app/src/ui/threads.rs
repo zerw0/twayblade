@@ -639,8 +639,8 @@ impl MatrixApp {
                     }))
                     .children(self.edit_bar(true, cx))
                     .child(
-                        // The main composer's box: the field, then a toolbar
-                        // row with the send button at the same size.
+                        // The main composer's box and row: the field, then
+                        // Attach and Send on the text line's centre.
                         v_flex()
                             .rounded(px(12.))
                             .border_1()
@@ -651,131 +651,150 @@ impl MatrixApp {
                                 field.child(self.attachment_tray(true, cx))
                             })
                             .child(
-                                self.composer_keys(div().id("thread-composer-panel"), true, cx)
-                                    // ↑/↓ start or step an edit before the
-                                    // text field moves its cursor.
-                                    // Escape inside the field cancels an edit; the field would
-                                    // otherwise take the key.
-                                    .capture_action(cx.listener(
-                                        |this,
-                                         _: &gpui_kit::component::input::Escape,
-                                         window,
-                                         cx| {
-                                            if this
-                                                .edit_session
-                                                .as_ref()
-                                                .is_some_and(|session| session.in_thread)
-                                            {
-                                                this.end_edit(window, cx);
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    ))
-                                    .capture_action(cx.listener(
-                                        |this,
-                                         _: &gpui_kit::component::input::MoveUp,
-                                         window,
-                                         cx| {
-                                            if this.edit_navigation_key("up", true, window, cx) {
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    ))
-                                    .capture_action(cx.listener(
-                                        |this,
-                                         _: &gpui_kit::component::input::MoveDown,
-                                         window,
-                                         cx| {
-                                            if this.edit_navigation_key("down", true, window, cx) {
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    ))
+                                h_flex()
+                                    .items_end()
                                     .min_w_0()
-                                    .px(px(12.))
-                                    .pt(px(8.))
-                                    .pb(px(2.))
-                                    .child({
-                                        let composer = t.composer.clone();
-                                        self.thread_selection_bar
-                                            .update(cx, |bar, cx| bar.track(&composer, cx));
-                                        self.thread_selection_bar.clone()
-                                    })
                                     .child(
-                                        Textarea::new(&t.composer)
-                                            .context_menu(
-                                                crate::ui::keyboard::composer_context_menu(
-                                                    t.composer.clone(),
-                                                ),
-                                            )
-                                            .accessibility_id("thread-composer")
-                                            .aria_label("Reply in thread")
-                                            .appearance(false)
-                                            .w_full()
-                                            .disabled(!t.ready)
-                                            .on_paste({
-                                                let paste_target = cx.weak_entity();
-                                                move |clipboard, window, cx| {
-                                                    paste_target
-                                                        .update(cx, |this, cx| {
-                                                            this.paste_attachment(
-                                                                true, clipboard, window, cx,
-                                                            )
-                                                        })
-                                                        .unwrap_or(false)
+                                        self.composer_keys(
+                                            div().id("thread-composer-panel"),
+                                            true,
+                                            cx,
+                                        )
+                                        // ↑/↓ start or step an edit before the
+                                        // text field moves its cursor.
+                                        // Escape inside the field cancels an edit; the field would
+                                        // otherwise take the key.
+                                        .capture_action(cx.listener(
+                                            |this,
+                                             _: &gpui_kit::component::input::Escape,
+                                             window,
+                                             cx| {
+                                                if this
+                                                    .edit_session
+                                                    .as_ref()
+                                                    .is_some_and(|session| session.in_thread)
+                                                {
+                                                    this.end_edit(window, cx);
+                                                    cx.stop_propagation();
                                                 }
+                                            },
+                                        ))
+                                        .capture_action(cx.listener(
+                                            |this,
+                                             _: &gpui_kit::component::input::MoveUp,
+                                             window,
+                                             cx| {
+                                                if this.edit_navigation_key("up", true, window, cx)
+                                                {
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
+                                        .capture_action(cx.listener(
+                                            |this,
+                                             _: &gpui_kit::component::input::MoveDown,
+                                             window,
+                                             cx| {
+                                                if this
+                                                    .edit_navigation_key("down", true, window, cx)
+                                                {
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .pl(px(12.))
+                                        .pr(px(4.))
+                                        .pt(px((crate::ui::conversation::COMPOSER_ROW - 32.) / 2.)
+                                            - crate::ui::conversation::composer_text_raise(cx))
+                                        .pb(px((crate::ui::conversation::COMPOSER_ROW - 32.) / 2.)
+                                            + crate::ui::conversation::composer_text_raise(cx))
+                                        .child({
+                                            let composer = t.composer.clone();
+                                            self.thread_selection_bar
+                                                .update(cx, |bar, cx| bar.track(&composer, cx));
+                                            self.thread_selection_bar.clone()
+                                        })
+                                        .child(
+                                            Textarea::new(&t.composer)
+                                                .context_menu(
+                                                    crate::ui::keyboard::composer_context_menu(
+                                                        t.composer.clone(),
+                                                    ),
+                                                )
+                                                .accessibility_id("thread-composer")
+                                                .aria_label("Reply in thread")
+                                                .appearance(false)
+                                                .w_full()
+                                                .disabled(!t.ready)
+                                                .on_paste({
+                                                    let paste_target = cx.weak_entity();
+                                                    move |clipboard, window, cx| {
+                                                        paste_target
+                                                            .update(cx, |this, cx| {
+                                                                this.paste_attachment(
+                                                                    true, clipboard, window, cx,
+                                                                )
+                                                            })
+                                                            .unwrap_or(false)
+                                                    }
+                                                }),
+                                        ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .h(px(crate::ui::conversation::COMPOSER_ROW))
+                                            .pr(px(6.))
+                                            .gap(px(2.))
+                                            .items_center()
+                                            .child(
+                                                Button::new("thread-attach-file")
+                                                    .ghost()
+                                                    .size(px(26.))
+                                                    .icon(assets::IconName::Paperclip)
+                                                    .accessibility_label("Attach file")
+                                                    .tooltip("Attach File…")
+                                                    .disabled(
+                                                        self.preview
+                                                            || !t.ready
+                                                            || t.attachments.full(),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.choose_attachment(true, window, cx)
+                                                        },
+                                                    )),
+                                            )
+                                            .child({
+                                                // As in the main composer: accent once
+                                                // there is something to send.
+                                                let send = Button::new("thread-send");
+                                                if empty && t.attachments.drafts.is_empty() {
+                                                    send.ghost()
+                                                } else {
+                                                    send.primary()
+                                                }
+                                                .h(px(28.))
+                                                .w(px(28.))
+                                                .rounded_full()
+                                                .icon(assets::IconName::Send)
+                                                .accessibility_label("Send thread reply")
+                                                .tooltip("Send Reply  ↩")
+                                                .disabled(
+                                                    self.preview
+                                                        || !t.ready
+                                                        || (empty
+                                                            && t.attachments.drafts.is_empty())
+                                                        || t.attachments.pending > 0
+                                                        || t.sending,
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.send_thread(window, cx)
+                                                }))
                                             }),
                                     ),
-                            )
-                            .child(
-                                h_flex()
-                                    .h(px(34.))
-                                    .px(px(6.))
-                                    .gap(px(2.))
-                                    .items_center()
-                                    .child(div().flex_1())
-                                    .child(
-                                        Button::new("thread-attach-file")
-                                            .ghost()
-                                            .size(px(26.))
-                                            .icon(assets::IconName::Paperclip)
-                                            .accessibility_label("Attach file")
-                                            .tooltip("Attach File…")
-                                            .disabled(
-                                                self.preview || !t.ready || t.attachments.full(),
-                                            )
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.choose_attachment(true, window, cx)
-                                            })),
-                                    )
-                                    .child({
-                                        // As in the main composer: accent once
-                                        // there is something to send.
-                                        let send = Button::new("thread-send");
-                                        if empty && t.attachments.drafts.is_empty() {
-                                            send.ghost()
-                                        } else {
-                                            send.primary()
-                                        }
-                                        .h(px(28.))
-                                        .w(px(28.))
-                                        .rounded_full()
-                                        .icon(assets::IconName::Send)
-                                        .accessibility_label("Send thread reply")
-                                        .tooltip("Send Reply  ↩")
-                                        .disabled(
-                                            self.preview
-                                                || !t.ready
-                                                || (empty && t.attachments.drafts.is_empty())
-                                                || t.attachments.pending > 0
-                                                || t.sending,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.send_thread(window, cx)
-                                            }),
-                                        )
-                                    }),
                             ),
                     ),
             )

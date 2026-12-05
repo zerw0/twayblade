@@ -157,6 +157,9 @@ impl MessageScrollerState {
     }
 }
 
+/// Names the day a row belongs to.
+type DayOfRow = Box<dyn Fn(usize, &App) -> Option<SharedString>>;
+
 /// A virtualized, bottom-aligned message list with a scrollbar and a
 /// jump-to-latest button.
 #[derive(IntoElement)]
@@ -168,6 +171,10 @@ pub struct MessageScroller {
     row_style: StyleRefinement,
     jump_button_label: SharedString,
     label: Option<SharedString>,
+    /// New messages below the viewport, shown on the jump button.
+    jump_count: Option<u64>,
+    /// Names the day of a row, for the floating date pill while scrolled up.
+    day_of_row: Option<DayOfRow>,
 }
 
 impl MessageScroller {
@@ -186,7 +193,25 @@ impl MessageScroller {
             row_style: StyleRefinement::default(),
             jump_button_label: "Jump to latest".into(),
             label: None,
+            jump_count: None,
+            day_of_row: None,
         }
+    }
+
+    /// Show `count` new messages on the jump button ("3 new").
+    pub fn with_jump_count(mut self, count: Option<u64>) -> Self {
+        self.jump_count = count.filter(|count| *count > 0);
+        self
+    }
+
+    /// While scrolled up, float the day of the top row over the list, as
+    /// Telegram and Slack do, so the reader knows where in history they are.
+    pub fn with_day_pill(
+        mut self,
+        day: impl Fn(usize, &App) -> Option<SharedString> + 'static,
+    ) -> Self {
+        self.day_of_row = Some(Box::new(day));
+        self
     }
 
     /// What screen readers call the message list, e.g. "Messages in General".
@@ -228,6 +253,12 @@ impl RenderOnce for MessageScroller {
             cx,
         );
         let tokens = cx.theme().semantic_tokens();
+        // The day of the row at the top of the viewport.
+        let day = self
+            .day_of_row
+            .as_ref()
+            .filter(|_| scrolled_up)
+            .and_then(|day| day(list_state.logical_scroll_top().item_ix, cx));
         let row_style = self.row_style;
         let mut renderer = self.renderer;
 
@@ -281,6 +312,36 @@ impl RenderOnce for MessageScroller {
             .min_h_0()
             .overflow_hidden()
             .child(viewport)
+            .when_some(day, |this, day| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(rems(0.5))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .opacity(jump_button_visibility)
+                        .child(
+                            div()
+                                .id("day-pill")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(day.clone())
+                                .px(rems(0.75))
+                                .py(rems(0.2))
+                                .rounded(cx.theme().radius_full())
+                                .border_1()
+                                .border_color(tokens.colors.border)
+                                .bg(tokens.colors.background)
+                                .shadow_sm()
+                                .text_size(rems(0.85))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.colors.muted_foreground)
+                                .child(day),
+                        ),
+                )
+            })
             .when(jump_button_visibility > 0., |this| {
                 let state = self.state.clone();
                 this.child(
@@ -296,6 +357,11 @@ impl RenderOnce for MessageScroller {
                             Button::new((root_id, "jump-to-latest"))
                                 .secondary()
                                 .icon(IconName::ArrowDown)
+                                .when_some(self.jump_count, |button, count| {
+                                    button.label(format!("{count} new")).accessibility_label(
+                                        format!("{}, {count} new messages", self.jump_button_label),
+                                    )
+                                })
                                 .tooltip(self.jump_button_label)
                                 .rounded(cx.theme().radius_full())
                                 .border_1()

@@ -3234,6 +3234,14 @@ fn call_focus_button_toggles_one_person_large(cx: &mut TestAppContext) {
     cx.update(|cx| app.update(cx, |app, _| app.preview_call("--preview-call-group")));
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
+        // A tile's controls show with the pointer over it.
+        assert!(
+            !window
+                .find("call-focus-@alex:preview.invalid-PREVIEW")
+                .visible()
+        );
+        window.hover("call-tile-@alex:preview.invalid-PREVIEW", cx);
+        window.render_frame(cx);
         window.click("call-focus-@alex:preview.invalid-PREVIEW", cx);
     })
     .expect("focus a participant");
@@ -3309,6 +3317,8 @@ fn volume_menu_belongs_to_other_people_and_shows_local_playback(cx: &mut TestApp
         );
     });
     cx.update_window(window, |_, window, cx| {
+        window.hover("call-tile-@alex:preview.invalid-PREVIEW", cx);
+        window.render_frame(cx);
         window.click("call-more-@alex:preview.invalid:PREVIEW", cx);
     })
     .expect("open the menu");
@@ -5586,4 +5596,128 @@ fn composer_and_message_toolbar_hold_their_alignment(cx: &mut TestAppContext) {
         })
         .unwrap();
     }
+}
+
+/// Typing in the title-bar search lists matches in its own panel and leaves
+/// the sidebar showing the current space's conversations.
+#[gpui_kit::test]
+fn title_search_leaves_the_sidebar_alone(cx: &mut TestAppContext) {
+    let (window, _) = preview_window(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("title-search").click("input-state", cx);
+        window.input("zzz-no-room", cx);
+        window.render_frame(cx);
+        assert!(window.find("room-general").visible());
+        assert!(window.try_find("sidebar-empty").is_none());
+    })
+    .unwrap();
+}
+
+/// A room still loading its first page shows message-shaped placeholders.
+#[gpui_kit::test]
+fn a_loading_room_shows_placeholder_messages(cx: &mut TestAppContext) {
+    let (window, app) = preview_window(cx);
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.preview_room_loading = true;
+            app.groups.clear();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("timeline-skeleton").visible());
+    })
+    .unwrap();
+}
+
+/// Scrolled up, the reader sees which day they are in and how many new
+/// messages wait below.
+#[gpui_kit::test]
+fn scrolled_up_timeline_shows_the_day_and_new_count(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt;
+    let (window, app) = preview_window_sized(cx, size(px(1120.), px(420.)));
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            if let Some(room) = app
+                .snapshot
+                .rooms
+                .iter_mut()
+                .find(|room| room.id == "general")
+            {
+                room.unread = 3;
+            }
+            app.scroller
+                .update(cx, |state, cx| state.scroll_to_item(0, cx));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.within("messages").find("day-pill").visible());
+    })
+    .unwrap();
+    // The jump button fades in over a short transition.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .find_by_label("Jump to latest, 3 new messages")
+                .visible()
+        );
+    })
+    .unwrap();
+}
+
+/// Three or more membership changes in a row fold into one line that opens
+/// to show each change.
+#[gpui_kit::test]
+fn membership_runs_fold_and_unfold(cx: &mut TestAppContext) {
+    use twayblade_core::conversation::{Membership, MembershipKind};
+    let (window, app) = preview_window(cx);
+    let first = cx
+        .update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let mut snapshot = app.snapshot.clone();
+                let at = snapshot.messages.len();
+                for (ix, (user, name)) in [("@a", "Ana"), ("@b", "Bo"), ("@c", "Cy")]
+                    .iter()
+                    .enumerate()
+                {
+                    let mut message = snapshot.messages[0].clone();
+                    message.id = format!("join-{ix}");
+                    message.event_id = Some(format!("$join-{ix}"));
+                    message.kind = crate::backend::MessageKind::Membership;
+                    message.reactions.clear();
+                    message.thread_replies = 0;
+                    message.reply = None;
+                    message.membership = Some(Membership {
+                        kind: MembershipKind::Joined,
+                        target: (*user).into(),
+                        target_name: (*name).into(),
+                    });
+                    snapshot.messages.insert(at, message);
+                }
+                snapshot.revision += 1;
+                app.apply(snapshot, window, cx);
+            });
+            window.render_frame(cx);
+            app.read(cx)
+                .snapshot
+                .messages
+                .iter()
+                .find(|m| m.id.starts_with("join-"))
+                .map(|m| m.id.clone())
+                .unwrap()
+        })
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        let summary = gpui_kit::SharedString::from(format!("membership-summary-{first}"));
+        assert!(window.find(summary.clone()).visible());
+        assert!(window.try_find("message-row-join-1").is_none());
+        window.click(summary, cx);
+        window.render_frame(cx);
+        assert!(window.find("message-row-join-1").visible());
+    })
+    .unwrap();
 }

@@ -339,8 +339,10 @@ pub(super) struct MatrixApp {
     /// The message whose floating action bar is under the pointer, which
     /// keeps the bar open after the pointer leaves the message itself.
     pub hovered_toolbar: Option<String>,
-    /// The release whose corner card was closed this session (ui/update_card.rs).
-    pub dismissed_update: Option<String>,
+    /// Sample data only: show the shown room as still loading.
+    pub preview_room_loading: bool,
+    /// Folded membership runs the reader opened, by their first message.
+    pub expanded_memberships: std::collections::HashSet<String>,
     /// Each sidebar badge's last count and when it changed, so a new count
     /// rolls into place once (ui::rolling_badge).
     pub badge_counts: std::cell::RefCell<HashMap<String, (u64, Option<std::time::Instant>)>>,
@@ -820,7 +822,8 @@ impl MatrixApp {
             account_edit_busy: false,
             hovered_message: None,
             hovered_toolbar: None,
-            dismissed_update: None,
+            preview_room_loading: false,
+            expanded_memberships: Default::default(),
             badge_counts: Default::default(),
             swipe: Default::default(),
             voice_recorder: None,

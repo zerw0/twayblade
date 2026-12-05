@@ -22,6 +22,15 @@ pub(super) struct Preferences {
     pub updates: twayblade_platform::updates::Preferences,
     #[serde(deserialize_with = "section")]
     pub calls: Calls,
+    #[serde(deserialize_with = "section")]
+    pub notices: Notices,
+}
+/// Notices the user put away, so they stay away across launches.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Notices {
+    /// The release whose update card was closed; a newer one shows again.
+    pub hidden_update: Option<String>,
 }
 /// A section this build cannot read (a value from another build, such as a
 /// theme it does not have) falls back to its defaults on its own instead of
@@ -71,6 +80,7 @@ impl Default for Preferences {
             notifications: Default::default(),
             updates: Default::default(),
             calls: Default::default(),
+            notices: Default::default(),
         }
     }
 }
@@ -505,6 +515,7 @@ mod tests {
         custom.notifications.badge = false;
         custom.updates.enabled = false;
         custom.updates.channel = twayblade_platform::updates::Channel::Prerelease;
+        custom.notices.hidden_update = Some("9.0.0".into());
         custom.save(&path).unwrap();
         assert_eq!(Preferences::load(&path).unwrap(), custom);
         for invalid in ["corrupt", "{\"version\":999}"] {

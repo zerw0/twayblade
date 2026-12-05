@@ -67,6 +67,25 @@ pub(crate) fn roll_in(text: String, id: impl Into<ElementId>, animate: bool) -> 
         .into_any_element()
 }
 
+/// A slow breathing pulse for loading placeholders; still under Reduce Motion.
+pub(crate) fn pulse<E>(element: E, id: impl Into<ElementId>, reduce: bool) -> AnyElement
+where
+    E: IntoElement + Styled + 'static,
+{
+    if reduce || SETTLED {
+        return element.into_any_element();
+    }
+    element
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(1600))
+                .repeat()
+                .with_easing(bounce(ease_in_out)),
+            |element, t| element.opacity(1. - t * 0.45),
+        )
+        .into_any_element()
+}
+
 /// Fade in while sliding from the trailing edge (Info, thread, profile panels).
 pub(crate) fn slide_in<E>(element: E, id: impl Into<ElementId> + Clone, reduce: bool) -> AnyElement
 where
