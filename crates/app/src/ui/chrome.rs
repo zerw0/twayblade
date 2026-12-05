@@ -360,8 +360,12 @@ impl MatrixApp {
                 .flex()
                 .items_center()
                 .justify_center()
+                // Two-line rows give the room a tile in its own identity
+                // colour (as its avatar would have), keeping # or the lock so
+                // public and private rooms still read apart.
                 .when(two_lines, |tile| {
-                    tile.rounded_full().bg(cx.theme().secondary)
+                    tile.rounded(px(8.)).bg(crate::theme::avatar_color(&room.id)
+                        .opacity(if cx.theme().is_dark() { 0.24 } else { 0.14 }))
                 })
                 .child(
                     Icon::new(if room.public {
@@ -370,7 +374,11 @@ impl MatrixApp {
                         IconName::Lock
                     })
                     .size(px(if two_lines { 15. } else { 13. }))
-                    .text_color(muted),
+                    .text_color(if two_lines {
+                        crate::theme::avatar_text_color(&room.id, cx)
+                    } else {
+                        muted
+                    }),
                 )
                 .into_any_element()
         };
@@ -1108,14 +1116,14 @@ impl MatrixApp {
 
     pub(crate) fn sidebar_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let query = self.search.read(cx).value().to_lowercase();
+        // The title-bar search lists matching conversations in its own panel
+        // (ui/spotlight.rs), so typing there leaves the sidebar as it is.
         let selected_space = self
             .snapshot
             .spaces
             .iter()
             .find(|space| Some(&space.id) == self.navigation.selected_space.as_ref());
         let subspaces = selected_space
-            .filter(|_| query.is_empty())
             .map(|space| crate::model::Navigation::child_spaces(space, &self.snapshot))
             .unwrap_or_default();
         let visible: Vec<Room> = self
@@ -1123,22 +1131,16 @@ impl MatrixApp {
             .rooms
             .iter()
             .filter(|room| {
-                // A query finds conversations everywhere (Home, every space,
-                // DMs), not only in the space currently shown.
                 !room.is_space
-                    && if query.is_empty() {
-                        self.navigation.room_visible(&room.id, &self.snapshot)
-                            && (room.archived
-                                || selected_space.is_none_or(|space| {
-                                    crate::model::Navigation::room_in_space_group(
-                                        space,
-                                        &room.id,
-                                        &self.snapshot,
-                                    )
-                                }))
-                    } else {
-                        room.name.to_lowercase().contains(&query)
-                    }
+                    && self.navigation.room_visible(&room.id, &self.snapshot)
+                    && (room.archived
+                        || selected_space.is_none_or(|space| {
+                            crate::model::Navigation::room_in_space_group(
+                                space,
+                                &room.id,
+                                &self.snapshot,
+                            )
+                        }))
             })
             .cloned()
             .collect();
@@ -1150,11 +1152,6 @@ impl MatrixApp {
             .find(|space| Some(&space.id) == selected)
             .map(|space| space.name.clone())
             .unwrap_or_else(|| "Home".into());
-        let title = if query.is_empty() {
-            title
-        } else {
-            "All conversations".into()
-        };
         let mut list = v_flex()
             .id("room-list")
             .flex_1()
@@ -1222,9 +1219,7 @@ impl MatrixApp {
             }
         }
         if visible.is_empty() && subspaces.is_empty() {
-            let empty = if !query.is_empty() {
-                "No conversations match your search."
-            } else if self.snapshot.spaces_loaded {
+            let empty = if self.snapshot.spaces_loaded {
                 "No conversations here yet."
             } else {
                 "Organizing your rooms…"

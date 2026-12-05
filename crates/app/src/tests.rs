@@ -5587,3 +5587,74 @@ fn composer_and_message_toolbar_hold_their_alignment(cx: &mut TestAppContext) {
         .unwrap();
     }
 }
+
+/// Typing in the title-bar search lists matches in its own panel and leaves
+/// the sidebar showing the current space's conversations.
+#[gpui_kit::test]
+fn title_search_leaves_the_sidebar_alone(cx: &mut TestAppContext) {
+    let (window, _) = preview_window(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("title-search").click("input-state", cx);
+        window.input("zzz-no-room", cx);
+        window.render_frame(cx);
+        assert!(window.find("room-general").visible());
+        assert!(window.try_find("sidebar-empty").is_none());
+    })
+    .unwrap();
+}
+
+/// A room still loading its first page shows message-shaped placeholders.
+#[gpui_kit::test]
+fn a_loading_room_shows_placeholder_messages(cx: &mut TestAppContext) {
+    let (window, app) = preview_window(cx);
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.preview_room_loading = true;
+            app.groups.clear();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("timeline-skeleton").visible());
+    })
+    .unwrap();
+}
+
+/// Scrolled up, the reader sees which day they are in and how many new
+/// messages wait below.
+#[gpui_kit::test]
+fn scrolled_up_timeline_shows_the_day_and_new_count(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt;
+    let (window, app) = preview_window_sized(cx, size(px(1120.), px(420.)));
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            if let Some(room) = app
+                .snapshot
+                .rooms
+                .iter_mut()
+                .find(|room| room.id == "general")
+            {
+                room.unread = 3;
+            }
+            app.scroller
+                .update(cx, |state, cx| state.scroll_to_item(0, cx));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.within("messages").find("day-pill").visible());
+    })
+    .unwrap();
+    // The jump button fades in over a short transition.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .find_by_label("Jump to latest, 3 new messages")
+                .visible()
+        );
+    })
+    .unwrap();
+}

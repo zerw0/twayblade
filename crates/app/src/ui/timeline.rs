@@ -1157,6 +1157,25 @@ impl MatrixApp {
             )))
             .w_full()
             .relative()
+            // Minimal marks the message its floating toolbar acts on with a
+            // faint fill reaching a little past the text (IRC lines have their
+            // own); Bubbles has the bubble itself.
+            .when(
+                active && self.preferences.chat.style == ChatStyle::Minimal,
+                |view| {
+                    // First child, so it paints beneath the message.
+                    view.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(-6.))
+                            .right(px(-6.))
+                            .rounded(px(6.))
+                            .bg(cx.theme().secondary.opacity(0.5)),
+                    )
+                },
+            )
             .when(swipeable, |view| {
                 view.on_hover(cx.listener(move |this, hovered: &bool, _, _| {
                     if *hovered {

@@ -246,7 +246,7 @@ impl MatrixApp {
 
         let call_banner = self.call_banner(&room.id, cx);
         let body = if self.groups.is_empty() && load == RoomLoad::Loading {
-            div().flex_1().min_h_0().into_any_element()
+            self.timeline_skeleton(cx)
         } else if self.groups.is_empty() && load != RoomLoad::Ready {
             self.room_load_error(load, cx)
         } else if voice_channel || self.groups.is_empty() {
@@ -282,6 +282,18 @@ impl MatrixApp {
             .flex_1()
             .min_h_0()
             .with_jump_button_label("Jump to latest")
+            // Unread messages are the ones below a reader who scrolled up.
+            .with_jump_count(Some(room.unread))
+            .with_day_pill({
+                let weak = cx.weak_entity();
+                move |row, cx| {
+                    let app = weak.upgrade()?;
+                    let app = app.read(cx);
+                    let range = app.groups.get(row)?;
+                    let first = app.snapshot.messages.get(range.start)?;
+                    Some(day_label(first.timestamp_ms).into())
+                }
+            })
             .with_label(format!("Messages in {}", room.name))
             // Kit defaults to 32px between rows; groups own their 6px spacing.
             .with_row_style(StyleRefinement::default().px_0().pb_0())
@@ -684,6 +696,73 @@ impl MatrixApp {
         )
     }
 
+    /// Message-shaped placeholders while a room's first page loads, in the
+    /// current chat style, instead of an empty pane.
+    fn timeline_skeleton(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fill = cx.theme().skeleton;
+        let bubbles = self.preferences.chat.style == ChatStyle::Bubbles;
+        let avatars = self.preferences.chat.avatars;
+        let bar = |w: f32, h: f32, radius: f32| {
+            div()
+                .flex_none()
+                .w(px(w))
+                .max_w_full()
+                .h(px(h))
+                .rounded(px(radius))
+                .bg(fill)
+        };
+        // (outgoing, line widths): a short exchange.
+        let rows: [(bool, &[f32]); 4] = [
+            (false, &[260., 180.]),
+            (true, &[220.]),
+            (false, &[320.]),
+            (true, &[160., 240.]),
+        ];
+        let mut column = v_flex()
+            .id("timeline-skeleton")
+            .role(Role::Status)
+            .aria_label("Loading messages")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .justify_end()
+            .px(px(16.))
+            .pb(px(12.))
+            .gap(px(14.));
+        for (outgoing, lines) in rows {
+            let outgoing = outgoing && bubbles;
+            let body = v_flex()
+                .min_w_0()
+                .gap(px(if bubbles { 2. } else { 6. }))
+                .when(outgoing, |body| body.items_end())
+                .when(!outgoing, |body| body.child(bar(64., 9., 4.)))
+                .children(lines.iter().map(|w| {
+                    if bubbles {
+                        bar(*w, 34., 17.)
+                    } else {
+                        bar(*w * 1.6, 11., 4.)
+                    }
+                }));
+            column = column.child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap(px(8.))
+                    .when(outgoing, |row| row.justify_end())
+                    .when(!outgoing && avatars, |row| {
+                        let size = if bubbles { 28. } else { 32. };
+                        row.child(bar(size, size, size / 2.))
+                    })
+                    .child(body),
+            );
+        }
+        motion::pulse(
+            column,
+            "timeline-skeleton-pulse",
+            self.snapshot.reduce_motion,
+        )
+    }
+
     /// A slim strip under the header while there is no connection. The messages
     /// below are the saved ones; anything you send is queued and goes out when
     /// the connection returns.
@@ -727,7 +806,11 @@ impl MatrixApp {
     /// The shown room's loading state, as the view presents it.
     pub(crate) fn room_load(&self, room: &str) -> RoomLoad {
         if self.preview {
-            return RoomLoad::Ready;
+            return if self.preview_room_loading {
+                RoomLoad::Loading
+            } else {
+                RoomLoad::Ready
+            };
         }
         let current = self.snapshot.selected_room == room;
         match self.snapshot.timeline_phase {
