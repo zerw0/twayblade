@@ -16,6 +16,21 @@ pub(crate) enum RoomLoad {
     Unavailable,
 }
 
+/// Height of the composer's one-line row: the 32 pt text field and 3 pt
+/// above and below. The leading and trailing buttons sit in columns of the
+/// same height, so their centres stay on the first line's centre, and on the
+/// last line's as the field grows.
+pub(crate) const COMPOSER_ROW: f32 = 38.;
+
+/// How far the composer's text field is raised so its text, not its box,
+/// sits on the buttons' centre line. GPUI Kit sizes a one-line textarea for
+/// a shorter line than the one its editor draws, so the drawn text lands
+/// below the box's centre by a share of the font size (1.5 pt to the cap
+/// centre and 2.4 pt to the x-height centre at 13 pt, measured on a capture).
+pub(crate) fn composer_text_raise(cx: &App) -> Pixels {
+    cx.theme().font_size * 0.15
+}
+
 impl MatrixApp {
     pub(crate) fn conversation_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = theme::palette(cx);
@@ -231,10 +246,12 @@ impl MatrixApp {
 
         let call_banner = self.call_banner(&room.id, cx);
         let body = if self.groups.is_empty() && load == RoomLoad::Loading {
-            div().flex_1().min_h_0().into_any_element()
+            self.timeline_skeleton(cx)
         } else if self.groups.is_empty() && load != RoomLoad::Ready {
             self.room_load_error(load, cx)
-        } else if voice_channel || self.groups.is_empty() {
+        } else if self.groups.is_empty() && !voice_channel {
+            self.room_intro(&room, cx)
+        } else if voice_channel {
             v_flex()
                 .flex_1()
                 .min_h_0()
@@ -248,15 +265,13 @@ impl MatrixApp {
                         .child(room.name.clone()),
                 )
                 // Minimal placeholder reusing the existing empty-state layout.
-                .child(div().text_color(muted).child(if voice_channel {
+                .child(div().text_color(muted).child(
                     if self.live_call().is_some_and(|call| call.room_id == room.id) {
                         "Audio only."
                     } else {
                         "Join voice to start talking."
-                    }
-                } else {
-                    "No messages yet."
-                }))
+                    },
+                ))
                 .into_any_element()
         } else {
             let weak = cx.weak_entity();
@@ -267,6 +282,18 @@ impl MatrixApp {
             .flex_1()
             .min_h_0()
             .with_jump_button_label("Jump to latest")
+            // Unread messages are the ones below a reader who scrolled up.
+            .with_jump_count(Some(room.unread))
+            .with_day_pill({
+                let weak = cx.weak_entity();
+                move |row, cx| {
+                    let app = weak.upgrade()?;
+                    let app = app.read(cx);
+                    let range = app.groups.get(row)?;
+                    let first = app.snapshot.messages.get(range.start)?;
+                    Some(day_label(first.timestamp_ms).into())
+                }
+            })
             .with_label(format!("Messages in {}", room.name))
             // Kit defaults to 32px between rows; groups own their 6px spacing.
             .with_row_style(StyleRefinement::default().px_0().pb_0())
@@ -337,7 +364,9 @@ impl MatrixApp {
                 }))
                 .child(
                     div()
-                        .h(px(18.))
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
                         .pl(px(4.))
                         .text_size(px(11.))
                         .text_color(muted)
@@ -391,10 +420,13 @@ impl MatrixApp {
                 .when(self.voice_recorder.is_none(), |view| {
                     view.child(
                 v_flex()
-                    .rounded(px(9.))
+                    .id("composer-box")
+                    .test_support()
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(cx.theme().input)
                     .bg(palette.field)
+                    .shadow_xs()
                     .when(stacked, |view| view.child(self.attachment_tray(false, cx)))
                     .children(self.edit_bar(false, cx))
                     .children(self.reply_bar(cx))
@@ -402,6 +434,15 @@ impl MatrixApp {
                         h_flex()
                             .items_end()
                             .min_w_0()
+                            // More (polls, voice, stickers) leads the field, as in
+                            // Messages and Slack; quick actions trail it.
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .h(px(COMPOSER_ROW))
+                                    .pl(px(6.))
+                                    .child(self.composer_more_menu(editable, cx)),
+                            )
                             .child(
                                 self.composer_keys(div().id("composer-panel"), false, cx)
                                     // The text field binds ↑/↓ itself; take them first only when they
@@ -448,8 +489,10 @@ impl MatrixApp {
                                     ))
                                     .min_w_0()
                                     .flex_1()
-                                    .px(px(12.))
-                                    .py(px(8.))
+                                    .pl(px(4.))
+                                    .pr(px(8.))
+                                    .pt(px((COMPOSER_ROW - 32.) / 2.) - composer_text_raise(cx))
+                                    .pb(px((COMPOSER_ROW - 32.) / 2.) + composer_text_raise(cx))
                                     .child({
                                         let composer = self.composer.clone();
                                         self.selection_bar
@@ -482,10 +525,9 @@ impl MatrixApp {
                             .child(
                                 h_flex()
                                     .flex_none()
-                                    .h(px(42.))
+                                    .h(px(COMPOSER_ROW))
                                     .pr(px(6.))
                                     .gap(px(2.))
-                                    .child(self.composer_more_menu(editable, cx))
                                     .child(
                                         Button::new("attach-file")
                                             .ghost()
@@ -516,13 +558,19 @@ impl MatrixApp {
                                                 },
                                             )),
                                     )
-                                    .child(
-                                        Button::new("send")
-                                            .primary()
-                                            .h(px(26.))
-                                            .w(px(30.))
+                                    .child({
+                                        // Send takes the accent only once there is
+                                        // something to send.
+                                        let send = Button::new("send");
+                                        if empty && self.attachments.drafts.is_empty() {
+                                            send.ghost()
+                                        } else {
+                                            send.primary()
+                                        }
+                                            .h(px(28.))
+                                            .w(px(28.))
                                             .ml(px(4.))
-                                            .rounded(px(6.))
+                                            .rounded_full()
                                             .icon(IconName::Send)
                                             .accessibility_label(if editing {
                                                 "Save edit"
@@ -543,8 +591,8 @@ impl MatrixApp {
                                             )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.send(window, cx)
-                                            })),
-                                    ),
+                                            }))
+                                    }),
                             ),
                     ),
             )
@@ -595,30 +643,242 @@ impl MatrixApp {
             .map(|user| self.reader_name(user))
             .collect();
         let text = model::seen_by_line(&names)?;
-        // Clicking the line lists everyone who has read it.
+        // The readers' faces under the latest message's edge, as Element and
+        // Telegram show them; their names are in the label and the list.
+        const SHOWN: usize = 5;
+        let faces = h_flex()
+            .items_center()
+            .children(
+                latest
+                    .read_by
+                    .iter()
+                    .take(SHOWN)
+                    .enumerate()
+                    .map(|(index, user)| {
+                        let name = self.reader_name(user);
+                        div()
+                            .when(index > 0, |face| face.ml(px(-6.)))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(cx.theme().background)
+                            .child(self.avatar_image(
+                                self.member_avatar(user),
+                                user,
+                                &name,
+                                18.,
+                                9.,
+                                cx,
+                            ))
+                    }),
+            )
+            .when(latest.read_by.len() > SHOWN, |faces| {
+                faces.child(
+                    div()
+                        .pl(px(4.))
+                        .text_size(px(10.5))
+                        .child(format!("+{}", latest.read_by.len() - SHOWN)),
+                )
+            });
+        // Clicking the faces lists everyone who has read it.
         Some(
-            // Left-aligned under the composer's edge, like the typing line.
             h_flex()
                 .id("seen-by")
                 .w_full()
-                .justify_start()
+                .justify_end()
                 .min_w_0()
-                .child(
-                    self.read_by_popover(
-                        "latest",
-                        &latest.read_by,
-                        h_flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .min_w_0()
-                            .child(Icon::new(IconName::CheckCheck).size(px(12.)))
-                            .child(div().min_w_0().truncate().child(text.clone())),
-                        format!("{text}. Show everyone who has read it"),
-                        cx,
-                    ),
-                )
+                .child(self.read_by_popover(
+                    "latest",
+                    &latest.read_by,
+                    faces,
+                    format!("{text}. Show everyone who has read it"),
+                    cx,
+                ))
                 .test_support()
                 .into_any_element(),
+        )
+    }
+
+    /// The start of an empty conversation: what it is and the first things
+    /// to do there, as Slack's channel intro, instead of "No messages yet."
+    fn room_intro(&self, room: &Room, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let picture = if room.direct || room.avatar.is_some() {
+            self.avatar_image(room.avatar.as_deref(), &room.id, &room.name, 56., 28., cx)
+                .text_size(px(22.))
+                .into_any_element()
+        } else {
+            div()
+                .size(px(56.))
+                .rounded(px(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(
+                    crate::theme::avatar_color(&room.id).opacity(if cx.theme().is_dark() {
+                        0.24
+                    } else {
+                        0.14
+                    }),
+                )
+                .child(
+                    Icon::new(if room.public {
+                        IconName::Hash
+                    } else {
+                        IconName::Lock
+                    })
+                    .size(px(26.))
+                    .text_color(crate::theme::avatar_text_color(&room.id, cx)),
+                )
+                .into_any_element()
+        };
+        let (title, line) = if room.direct {
+            (
+                room.name.clone(),
+                format!("This is the start of your conversation with {}.", room.name),
+            )
+        } else {
+            (
+                format!("Welcome to #{}", room.name),
+                format!("This is the start of #{}.", room.name),
+            )
+        };
+        let invite_room = room.id.clone();
+        v_flex()
+            .id("room-intro")
+            .role(Role::Group)
+            .aria_label(title.clone())
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .justify_end()
+            .px(px(24.))
+            .pb(px(20.))
+            .gap(px(8.))
+            .child(picture)
+            .child(
+                div()
+                    .pt(px(4.))
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(title),
+            )
+            .child(div().max_w(px(520.)).text_color(muted).child(line))
+            .children(
+                room.topic
+                    .clone()
+                    .filter(|topic| !topic.trim().is_empty())
+                    .map(|topic| div().max_w(px(520.)).child(topic)),
+            )
+            .when(room.encrypted, |intro| {
+                intro.child(
+                    h_flex()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(muted)
+                        .child(Icon::new(IconName::Lock).size(px(12.)))
+                        .child("Messages here are end-to-end encrypted."),
+                )
+            })
+            .child(
+                h_flex()
+                    .pt(px(6.))
+                    .gap(px(8.))
+                    .when(!room.direct, |row| {
+                        row.child(
+                            Button::new("intro-invite")
+                                .outline()
+                                .small()
+                                .icon(IconName::UserPlus)
+                                .label("Invite People")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_management(
+                                        crate::ui::spaces::ManageKind::InviteMember(
+                                            invite_room.clone(),
+                                        ),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("intro-details")
+                            .outline()
+                            .small()
+                            .icon(IconName::PanelRight)
+                            .label(if room.direct { "Profile" } else { "Room Info" })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_details(window, cx)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Message-shaped placeholders while a room's first page loads, in the
+    /// current chat style, instead of an empty pane.
+    fn timeline_skeleton(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fill = cx.theme().skeleton;
+        let bubbles = self.preferences.chat.style == ChatStyle::Bubbles;
+        let avatars = self.preferences.chat.avatars;
+        let bar = |w: f32, h: f32, radius: f32| {
+            div()
+                .flex_none()
+                .w(px(w))
+                .max_w_full()
+                .h(px(h))
+                .rounded(px(radius))
+                .bg(fill)
+        };
+        // (outgoing, line widths): a short exchange.
+        let rows: [(bool, &[f32]); 4] = [
+            (false, &[260., 180.]),
+            (true, &[220.]),
+            (false, &[320.]),
+            (true, &[160., 240.]),
+        ];
+        let mut column = v_flex()
+            .id("timeline-skeleton")
+            .role(Role::Status)
+            .aria_label("Loading messages")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .justify_end()
+            .px(px(16.))
+            .pb(px(12.))
+            .gap(px(14.));
+        for (outgoing, lines) in rows {
+            let outgoing = outgoing && bubbles;
+            let body = v_flex()
+                .min_w_0()
+                .gap(px(if bubbles { 2. } else { 6. }))
+                .when(outgoing, |body| body.items_end())
+                .when(!outgoing, |body| body.child(bar(64., 9., 4.)))
+                .children(lines.iter().map(|w| {
+                    if bubbles {
+                        bar(*w, 34., 17.)
+                    } else {
+                        bar(*w * 1.6, 11., 4.)
+                    }
+                }));
+            column = column.child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap(px(8.))
+                    .when(outgoing, |row| row.justify_end())
+                    .when(!outgoing && avatars, |row| {
+                        let size = if bubbles { 28. } else { 32. };
+                        row.child(bar(size, size, size / 2.))
+                    })
+                    .child(body),
+            );
+        }
+        motion::pulse(
+            column,
+            "timeline-skeleton-pulse",
+            self.snapshot.reduce_motion,
         )
     }
 
@@ -665,7 +925,11 @@ impl MatrixApp {
     /// The shown room's loading state, as the view presents it.
     pub(crate) fn room_load(&self, room: &str) -> RoomLoad {
         if self.preview {
-            return RoomLoad::Ready;
+            return if self.preview_room_loading {
+                RoomLoad::Loading
+            } else {
+                RoomLoad::Ready
+            };
         }
         let current = self.snapshot.selected_room == room;
         match self.snapshot.timeline_phase {

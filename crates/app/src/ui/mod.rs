@@ -40,6 +40,7 @@ pub(crate) mod spaces;
 pub(crate) mod stickers;
 pub(crate) mod swipe_reply;
 pub(crate) mod threads;
+pub(crate) mod update_card;
 pub(crate) mod viewer;
 pub(crate) mod voice;
 
@@ -104,12 +105,17 @@ pub(crate) fn avatar(label: &str, fill: Hsla, size: f32, radius: f32, palette: &
 
 /// Unread count as a quiet grey pill, like Mail's sidebar counts.
 fn badge(count: u64, cx: &App) -> Div {
+    badge_pill(cx).child(badge_text(count))
+}
+
+fn badge_pill(cx: &App) -> Div {
     div()
         .flex_none()
         .min_w(px(18.))
         .h(px(16.))
         .px(px(5.))
         .rounded(px(8.))
+        .overflow_hidden()
         .bg(cx.theme().secondary)
         .text_color(cx.theme().muted_foreground)
         .text_size(px(11.))
@@ -117,11 +123,58 @@ fn badge(count: u64, cx: &App) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .child(if count > 99 {
-            "99+".to_owned()
-        } else {
-            count.to_string()
-        })
+}
+
+fn badge_text(count: u64) -> String {
+    if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    }
+}
+
+/// Whether a badge `key` showing `count` changed from a count already on
+/// screen within the last moment, which is when its number rolls in.
+fn count_changed(
+    seen: &mut std::collections::HashMap<String, (u64, Option<std::time::Instant>)>,
+    key: &str,
+    count: u64,
+    now: std::time::Instant,
+) -> bool {
+    const ROLLING: std::time::Duration = std::time::Duration::from_millis(400);
+    match seen.get_mut(key) {
+        // First sight (launch, a new room): no roll.
+        None => {
+            seen.insert(key.to_owned(), (count, None));
+            false
+        }
+        Some((last, changed)) => {
+            if *last != count {
+                *last = count;
+                *changed = Some(now);
+            }
+            changed.is_some_and(|at| now.duration_since(at) < ROLLING)
+        }
+    }
+}
+
+impl MatrixApp {
+    /// A sidebar badge whose number rolls in when it changes (see
+    /// `motion::roll_in`); under Reduce Motion it just changes.
+    fn rolling_badge(&self, key: &str, count: u64, cx: &App) -> Div {
+        let animate = !self.snapshot.reduce_motion
+            && count_changed(
+                &mut self.badge_counts.borrow_mut(),
+                key,
+                count,
+                std::time::Instant::now(),
+            );
+        badge_pill(cx).child(motion::roll_in(
+            badge_text(count),
+            SharedString::from(format!("badge-{key}-{count}")),
+            animate,
+        ))
+    }
 }
 
 fn time_label(timestamp_ms: i64) -> String {
@@ -222,7 +275,7 @@ impl Render for MatrixApp {
             self.scroller
                 .update(cx, |state, cx| state.scroll_to_item(ix, cx));
         }
-        // "Write to # General" names the destination, as Slack does.
+        // "Message #General" names the destination, as Slack does.
         let placeholder: SharedString = self
             .snapshot
             .rooms
@@ -232,7 +285,7 @@ impl Render for MatrixApp {
                 if room.direct {
                     format!("Message {}", room.name)
                 } else {
-                    format!("Write to # {}", room.name)
+                    format!("Message #{}", room.name)
                 }
             })
             .unwrap_or_else(|| "Message".into())
@@ -572,10 +625,50 @@ impl Render for MatrixApp {
                         view.child(self.add_account_sheet(cx))
                     })
                     .children(overlay)
+                    .when(workspace, |view| view.children(self.update_card(cx)))
                     .children(self.spotlight_view(window, cx))
                     .when(self.notification_sample, |view| {
                         view.child(self.notification_sample_view(cx))
                     }),
             )
+    }
+}
+
+/// A brief confirmation in the window's toast stack that hides on its own,
+/// for results with nothing else on screen to show them: copied, saved, sent.
+pub(crate) fn toast(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+    use gpui_kit::component::WindowExt as _;
+    window.push_notification(
+        gpui_kit::component::notification::Notification::success(text).autohide(true),
+        cx,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_changed;
+    use std::{collections::HashMap, time::Duration, time::Instant};
+
+    #[test]
+    fn badge_counts_roll_only_when_a_shown_count_changes() {
+        let mut seen = HashMap::new();
+        let start = Instant::now();
+        // First sight, as at launch: no roll.
+        assert!(!count_changed(&mut seen, "room", 3, start));
+        assert!(!count_changed(&mut seen, "room", 3, start));
+        // A new message: the new count rolls in, then settles.
+        assert!(count_changed(&mut seen, "room", 4, start));
+        assert!(count_changed(
+            &mut seen,
+            "room",
+            4,
+            start + Duration::from_millis(100)
+        ));
+        assert!(!count_changed(
+            &mut seen,
+            "room",
+            4,
+            start + Duration::from_secs(1)
+        ));
     }
 }

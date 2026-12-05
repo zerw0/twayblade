@@ -258,11 +258,11 @@ async fn secure_backup_fresh_store_recovery_and_sas() {
         fresh.has_identity && !fresh.verified,
         "fresh SAS device must remain unverified"
     );
+    // What "Use another device" sends: one request to every signed session of
+    // the account, not to a chosen device. `second` is signed after recovery.
     checked(
-        third_security
-            .request_verification(second.client.device_id().unwrap().to_string())
-            .await,
-        "SAS request",
+        third_security.request_self_verification().await,
+        "self-verification request",
     );
     wait_security("incoming SAS request", &second_security, |snapshot| {
         snapshot

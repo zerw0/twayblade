@@ -267,8 +267,8 @@ fn main() {
                         view.snapshot.security.has_identity = true;
                         view.snapshot.security.backup_exists = true;
                         view.snapshot.security.devices = vec![
-                            twayblade_core::security::DeviceRow { id: "SAMPLEMAC".into(), name: Some("Twayblade on this Mac".into()), verified: false, current: true },
-                            twayblade_core::security::DeviceRow { id: "SAMPLEPHONE".into(), name: Some("Sample phone".into()), verified: true, current: false },
+                            twayblade_core::security::DeviceRow { id: "SAMPLEMAC".into(), name: Some("Twayblade on this Mac".into()), verified: false, signed: false, current: true },
+                            twayblade_core::security::DeviceRow { id: "SAMPLEPHONE".into(), name: Some("Sample phone".into()), verified: true, signed: true, current: false },
                         ];
                         if args.iter().any(|arg| arg == "--preview-verify") {
                             view.snapshot.security.verification = Some(twayblade_core::security::VerificationView { flow: "sample".into(), device: "Sample second device".into(), incoming: false, phase: twayblade_core::security::VerificationPhase::Emojis([("🐶", "Dog"), ("🌳", "Tree"), ("🚀", "Rocket"), ("🎸", "Guitar"), ("🍎", "Apple"), ("🔔", "Bell"), ("🦋", "Butterfly")].into_iter().map(|(symbol, name)| (symbol.into(), name.into())).collect()) });
@@ -333,6 +333,13 @@ fn main() {
                     if args.iter().any(|arg| arg == "--preview-viewer") { view.preview_viewer(window,cx); }
                     if args.iter().any(|arg| arg == "--preview-leave") { view.open_management(ui::spaces::ManageKind::LeaveRoom("general".into()),window,cx); }
                     if args.iter().any(|arg| arg == "--preview-spotlight") { view.spotlight_open = true; }
+                    if let Some(query) = args.iter().position(|arg| arg == "--preview-spotlight-query").and_then(|ix| args.get(ix + 1)) { view.spotlight_open = true; view.search.update(cx, |state, cx| state.set_value(query.clone(), window, cx)); }
+                    if args.iter().any(|arg| arg == "--preview-draft") { view.composer.update(cx, |state, cx| state.set_value("Looks good to me, ship it", window, cx)); }
+                    if args.iter().any(|arg| arg == "--preview-scrolled") { if let Some(room) = view.snapshot.rooms.iter_mut().find(|room| room.id == view.snapshot.selected_room) { room.unread = 3; } let scroller = view.scroller.clone(); window.defer(cx, move |_, cx| scroller.update(cx, |state, cx| { state.scroll_to_item(2, cx); })); }
+                    if args.iter().any(|arg| arg == "--preview-empty") { view.snapshot.messages.clear(); view.groups.clear(); }
+                    if args.iter().any(|arg| arg == "--preview-loading") { view.preview_room_loading = true; view.groups.clear(); }
+                    if args.iter().any(|arg| arg == "--preview-hover") { view.hovered_message = view.snapshot.messages.iter().find(|message| message.body.starts_with("Pushed the icon fixes")).map(|message| message.id.clone()); }
+                    if args.iter().any(|arg| arg == "--preview-toast") { window.defer(cx, |window, cx| ui::toast("Link copied", window, cx)); }
                     if args.iter().any(|arg| arg == "--preview-mention") {
                         let text = "Thanks @";
                         view.composer.update(cx, |state, cx| state.set_value(text, window, cx));

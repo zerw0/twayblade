@@ -6,6 +6,52 @@ const STICKER: f32 = 160.;
 /// Width of the leading time column ("23:59" at 11 pt) and the gap after it.
 const TIME_COLUMN: f32 = 38.;
 const TIME_COLUMN_GAP: f32 = 10.;
+/// Runs of this many membership changes or more fold into one line.
+const MEMBERSHIP_FOLD: usize = 3;
+/// Bubble corners: the outer radius, and the tighter radius where two
+/// bubbles of one run meet on the sender's side.
+const BUBBLE_RADIUS: f32 = 18.;
+const BUBBLE_JOIN_RADIUS: f32 = 5.;
+/// Line height inside messages: tighter than prose, so short lines read as
+/// one block and a run of bubbles stays compact.
+const MESSAGE_LINE_HEIGHT: f32 = 1.42;
+/// The floating message toolbar: button size, its 2 pt inset and 1 pt
+/// border, and its distance from the bubble.
+const TOOLBAR_BUTTON: f32 = 26.;
+const TOOLBAR_HEIGHT: f32 = TOOLBAR_BUTTON + 2. * 2. + 2. * 1.;
+const TOOLBAR_GAP: f32 = 8.;
+
+/// Where a bubble sits in a run of messages from one sender, which decides
+/// which of its corners join the bubbles above and below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Run {
+    Single,
+    First,
+    Middle,
+    Last,
+}
+
+impl Run {
+    fn at(index: usize, len: usize) -> Self {
+        match (index == 0, index + 1 == len) {
+            (true, true) => Self::Single,
+            (true, false) => Self::First,
+            (false, true) => Self::Last,
+            (false, false) => Self::Middle,
+        }
+    }
+
+    /// Whether the corner above (`top`) or below on the sender's side joins
+    /// a neighbouring bubble.
+    fn joins(self, top: bool) -> bool {
+        match self {
+            Self::Single => false,
+            Self::Middle => true,
+            Self::First => !top,
+            Self::Last => top,
+        }
+    }
+}
 
 impl MatrixApp {
     pub(crate) fn message_body(
@@ -15,9 +61,47 @@ impl MatrixApp {
         in_thread: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.message_body_in(message, outgoing, in_thread, Run::Single, cx)
+    }
+
+    pub(crate) fn message_body_in(
+        &self,
+        message: &crate::backend::Message,
+        outgoing: bool,
+        in_thread: bool,
+        run: Run,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = theme::palette(cx);
         let bubbles = self.preferences.chat.style == ChatStyle::Bubbles;
         let outgoing = outgoing && bubbles;
+        // A picture without caption or quote stands on its own, without a
+        // surface around it, like a sticker.
+        let bare_image = message.kind == MessageKind::Image
+            && message.body.trim().is_empty()
+            && message.reply.is_none()
+            && message.attachment.is_some();
+        let surface = bubbles && !bare_image;
+        let on_bubble = if outgoing {
+            cx.theme().primary_foreground
+        } else {
+            cx.theme().foreground
+        };
+        // Secondary text on a bubble is tinted from its own foreground, so it
+        // stays readable on the accent fill as well as the neutral one.
+        let on_bubble_muted = if outgoing {
+            on_bubble.opacity(0.78)
+        } else {
+            cx.theme().muted_foreground
+        };
+        let corner = |top: bool| {
+            px(if run.joins(top) {
+                BUBBLE_JOIN_RADIUS
+            } else {
+                BUBBLE_RADIUS
+            })
+        };
+        let (round, joined_top, joined_bottom) = (px(BUBBLE_RADIUS), corner(true), corner(false));
         // Only the cursor message's controls are Tab stops (see `ui::focus`);
         // its hover actions also show while it has keyboard focus.
         let stops = self.message_tab_stops(in_thread, &message.id);
@@ -34,401 +118,564 @@ impl MatrixApp {
                 } else {
                     MessageAlignment::Start
                 })
-                .with_variant(if !bubbles {
+                .with_variant(if !surface {
                     BubbleVariant::Ghost
                 } else if outgoing {
                     BubbleVariant::Filled
                 } else {
                     BubbleVariant::Secondary
                 })
-                .content(BubbleContent::new().child({
-                    let mut content = v_flex().min_w_0().gap(px(3.));
-                    if let Some(reply) = &message.reply {
-                        let (sender, excerpt) = match reply {
-                            ReplyTarget::Ready { sender, excerpt } => {
-                                (sender.as_str(), excerpt.as_str())
-                            }
-                            ReplyTarget::Pending => ("", "Loading the original message…"),
-                            // Usually history from before you joined; no fake sender name.
-                            ReplyTarget::Unavailable => ("", "Replying to an earlier message"),
-                        };
-                        // Line styles quote on one line: "↩ Sender  excerpt…".
-                        let one_line = self.preferences.chat.style != ChatStyle::Bubbles;
-                        // Clicking the quote jumps to the original message.
-                        let jump = message
-                            .reply_to
-                            .clone()
-                            .filter(|_| !matches!(reply, ReplyTarget::Unavailable));
-                        content = content.child(
-                            div()
-                                .id(SharedString::from(format!("reply-{}", message.id)))
-                                .when_some(jump, |quote, event| {
-                                    quote
-                                        .cursor_pointer()
-                                        .rounded(px(4.))
-                                        .hover(|quote| quote.opacity(1.))
-                                        .tooltip(|window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                "Go to Original Message",
-                                            )
-                                            .build(window, cx)
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.jump_to_reply(
-                                                in_thread,
-                                                event.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                })
-                                .flex()
-                                .when(one_line, |quote| {
-                                    quote.flex_row().items_center().gap(px(6.))
-                                })
-                                .when(!one_line, |quote| quote.flex_col())
-                                .min_w_0()
-                                .when(one_line, |quote| {
-                                    quote.child(
-                                        Icon::new(IconName::CornerUpLeft)
-                                            .size(px(12.))
-                                            .text_color(cx.theme().muted_foreground),
-                                    )
-                                })
-                                .when(!one_line, |quote| {
-                                    quote
-                                        .border_l_2()
-                                        .border_color(if outgoing {
-                                            cx.theme().primary_foreground.opacity(0.6)
-                                        } else {
-                                            cx.theme().primary
-                                        })
-                                        .pl(px(7.))
-                                })
-                                .text_size(px(11.5))
-                                .opacity(0.85)
-                                .when(!sender.is_empty(), |quote| {
-                                    quote.child(
-                                        div()
-                                            .flex_none()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .truncate()
-                                            .child(sender.to_owned()),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .when(one_line, |line| line.flex_1())
-                                        .truncate()
-                                        .when(sender.is_empty(), |line| line.italic())
-                                        .child(excerpt.to_owned()),
-                                )
-                                .test_support(),
-                        );
-                    }
-                    let message_font = theme::message_font(cx);
-                    // A few emoji on their own read as a reaction: show them large.
-                    let base = f32::from(self.preferences.appearance.message_size);
-                    let emoji_size = (message.kind == MessageKind::Text
-                        && message.attachment.is_none())
-                    .then(|| model::emoji_only_count(&message.body))
-                    .flatten()
-                    .map(|count| if count <= 3 { base * 2.6 } else { base * 1.7 });
-                    // An image shows the picture alone: its filename is in the
-                    // accessible label and the viewer, and only a caption is text.
-                    let image_text =
-                        message.kind != MessageKind::Image || !message.body.trim().is_empty();
-                    content = content.when(image_text, |content| {
-                        content.child(
-                            div()
-                                .font_family(message_font)
-                                .text_size(px(emoji_size.unwrap_or(base)))
-                                .child(
-                                    TextView::markdown(
-                                        SharedString::from(format!("message-{}", message.id)),
-                                        match &message.rich {
-                                            Some(rich) => model::rich_markdown(rich),
-                                            _ if message.kind == MessageKind::Image => {
-                                                model::plain_text(&message.body)
-                                            }
-                                            _ => model::plain_text(&model::message_text(message)),
-                                        },
-                                    )
-                                    .selectable(true)
-                                    // Show the real destination; a label can disguise it.
-                                    .link_tooltip(|url, window, cx| {
-                                        let text = match model::mentioned_user(url) {
-                                            Some(user) => {
-                                                SharedString::from(format!("Show Profile · {user}"))
-                                            }
-                                            None => url.clone(),
-                                        };
-                                        gpui_kit::component::tooltip::Tooltip::new(text)
-                                            .build(window, cx)
-                                    })
-                                    .on_link_click({
-                                        let weak = cx.weak_entity();
-                                        move |url, _, window, cx| {
-                                            // A mention opens the person's profile beside the chat.
-                                            if let Some(user) = model::mentioned_user(url) {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    let name = this
-                                                        .snapshot
-                                                        .members
-                                                        .iter()
-                                                        .find(|member| member.user_id == user)
-                                                        .map(|member| member.display_name.clone())
-                                                        .filter(|name| !name.is_empty())
-                                                        .unwrap_or_else(|| user.clone());
-                                                    this.open_profile(user, name, window, cx);
-                                                });
-                                                return;
-                                            }
-                                            if url::Url::parse(url).is_ok_and(|url| {
-                                                matches!(url.scheme(), "https" | "http" | "mailto")
-                                            }) {
-                                                cx.open_url(url);
-                                            }
-                                        }
-                                    })
-                                    .when(
-                                        matches!(
-                                            message.kind,
-                                            MessageKind::Emote | MessageKind::Notice
-                                        ),
-                                        |text| text.italic(),
-                                    ),
-                                ),
-                        )
-                    });
-                    if let Some(card) = self.link_preview_card(message, outgoing, cx) {
-                        content = content.child(card);
-                    }
-                    if message.edited {
-                        content = content.child(
-                            div()
-                                .id(SharedString::from(format!("edited-{}", message.id)))
-                                .text_size(px(10.5))
-                                .child("Edited")
-                                .test_support(),
-                        );
-                    }
-                    if let Some(attachment) = &message.attachment {
-                        let thumbnail = attachment
-                            .preview_png
-                            .as_ref()
-                            .and_then(|bytes| crate::ui::attachments::render_png(bytes, cx));
-                        if message.kind == MessageKind::Image {
-                            let id = message.id.clone();
-                            let keyboard_id = id.clone();
-                            let focus = self.image_focus(&id, cx).tab_stop(stops);
-                            let mut button = Button::new(SharedString::from(format!("image-{id}")))
-                                .ghost()
-                                .text_color(if outgoing {
-                                    cx.theme().primary_foreground
-                                } else {
-                                    cx.theme().foreground
-                                })
-                                .p_0()
-                                .track_focus(&focus)
-                                .tab_stop(stops)
-                                .accessibility_label(format!("Open image {}", attachment.filename))
-                                .tooltip("Open Image · Space")
-                                .disabled(message.event_id.is_none())
-                                .capture_key_down(cx.listener(
-                                    move |this, event: &KeyDownEvent, window, cx| {
-                                        if event.keystroke.key == "space"
-                                            && !event.keystroke.modifiers.modified()
-                                        {
-                                            this.open_viewer(
-                                                keyboard_id.clone(),
-                                                in_thread,
-                                                window,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_viewer(id.clone(), in_thread, window, cx)
-                                }));
-                            if let Some(image) = thumbnail {
-                                // Keep the picture's shape inside the box for the
-                                // chosen size (Settings › Chat › Images).
-                                let (max_w, max_h) = match self.preferences.chat.preview_size {
-                                    twayblade_core::conversation::PreviewSize::Default => {
-                                        (280., 180.)
-                                    }
-                                    twayblade_core::conversation::PreviewSize::Large => {
-                                        (560., 420.)
-                                    }
-                                };
-                                let size = image.size(0);
-                                let (w, h) = (
-                                    (size.width.0 as f32).max(1.),
-                                    (size.height.0 as f32).max(1.),
-                                );
-                                let scale = (max_w / w).min(max_h / h);
-                                button =
-                                    button.w(px(w * scale)).h(px(h * scale)).max_w_full().child(
-                                        img(image).size_full().object_fit(ObjectFit::Contain),
-                                    );
-                            } else if attachment.download_needed {
-                                // Automatic download is off here (#174).
-                                let load = message.id.clone();
-                                button = button
-                                    .small()
-                                    .icon(IconName::Download)
-                                    .label("Load Image")
-                                    .accessibility_label(format!(
-                                        "Load image {}",
-                                        attachment.filename
-                                    ))
-                                    .tooltip("Load Image")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.load_image(load.clone(), cx)
-                                    }));
+                .content(
+                    BubbleContent::new()
+                        .line_height(relative(MESSAGE_LINE_HEIGHT))
+                        .when(surface, |content| {
+                            let content = content.px(px(12.)).py(px(7.));
+                            // The sender's side joins the run; the far side stays round.
+                            if outgoing {
+                                content
+                                    .rounded_tl(round)
+                                    .rounded_bl(round)
+                                    .rounded_tr(joined_top)
+                                    .rounded_br(joined_bottom)
                             } else {
-                                // Still downloading or not previewable: hold the
-                                // picture's place rather than naming the file.
-                                let (w, h) = match self.preferences.chat.preview_size {
-                                    twayblade_core::conversation::PreviewSize::Default => {
-                                        (280., 180.)
+                                content
+                                    .rounded_tr(round)
+                                    .rounded_br(round)
+                                    .rounded_tl(joined_top)
+                                    .rounded_bl(joined_bottom)
+                            }
+                        })
+                        .child({
+                            let mut content = v_flex().min_w_0().gap(px(3.));
+                            if let Some(reply) = &message.reply {
+                                let (sender, excerpt) = match reply {
+                                    ReplyTarget::Ready { sender, excerpt } => {
+                                        (sender.as_str(), excerpt.as_str())
                                     }
-                                    twayblade_core::conversation::PreviewSize::Large => {
-                                        (560., 420.)
+                                    ReplyTarget::Pending => ("", "Loading the original message…"),
+                                    // Usually history from before you joined; no fake sender name.
+                                    ReplyTarget::Unavailable => {
+                                        ("", "Replying to an earlier message")
                                     }
                                 };
-                                button = button
-                                    .w(px(w))
-                                    .h(px(h))
-                                    .max_w_full()
-                                    .rounded(px(8.))
-                                    .bg(cx.theme().secondary)
-                                    .child(
-                                        Icon::new(IconName::Image)
-                                            .size(px(24.))
-                                            .text_color(cx.theme().muted_foreground),
-                                    );
-                            }
-                            if self.reveal_image.as_ref() == Some(&message.id) {
-                                let target = message.id.clone();
-                                let weak = cx.weak_entity();
-                                button = button.relative().child(
-                                    canvas(
-                                        move |bounds, window, cx| {
-                                            window.request_autoscroll(bounds);
-                                            window.defer(cx, move |_, cx| {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    if this.reveal_image.as_ref() == Some(&target) {
-                                                        this.reveal_image = None;
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            });
-                                        },
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .size_full(),
-                                );
-                            }
-                            content = content.child(button);
-                        }
-                        let on_bubble = if outgoing {
-                            cx.theme().primary_foreground
-                        } else {
-                            cx.theme().foreground
-                        };
-                        let id = message.id.clone();
-                        let filename = attachment.filename.clone();
-                        let open_id = id.clone();
-                        let open_name = filename.clone();
-                        let cancel_id = id.clone();
-                        if message.delivery == DeliveryState::Queued {
-                            content =
-                                content.child(
-                                    h_flex()
-                                        .gap(px(8.))
+                                // Line styles quote on one line: "↩ Sender  excerpt…".
+                                let one_line = self.preferences.chat.style != ChatStyle::Bubbles;
+                                // Clicking the quote jumps to the original message.
+                                let jump = message
+                                    .reply_to
+                                    .clone()
+                                    .filter(|_| !matches!(reply, ReplyTarget::Unavailable));
+                                content = content.child(
+                                    div()
+                                        .id(SharedString::from(format!("reply-{}", message.id)))
+                                        .when_some(jump, |quote, event| {
+                                            quote
+                                                .cursor_pointer()
+                                                .rounded(px(4.))
+                                                .hover(|quote| quote.opacity(1.))
+                                                .tooltip(|window, cx| {
+                                                    gpui_kit::component::tooltip::Tooltip::new(
+                                                        "Go to Original Message",
+                                                    )
+                                                    .build(window, cx)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.jump_to_reply(
+                                                            in_thread,
+                                                            event.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                        })
+                                        .flex()
+                                        .when(one_line, |quote| {
+                                            quote.flex_row().items_center().gap(px(6.))
+                                        })
+                                        .when(!one_line, |quote| quote.flex_col())
+                                        .min_w_0()
+                                        .when(one_line, |quote| {
+                                            quote.child(
+                                                Icon::new(IconName::CornerUpLeft)
+                                                    .size(px(12.))
+                                                    .text_color(cx.theme().muted_foreground),
+                                            )
+                                        })
+                                        // In a bubble the quote is a tinted inset of the
+                                        // bubble's own colour, so it reads on either fill.
+                                        .when(!one_line, |quote| {
+                                            quote
+                                                .rounded(px(9.))
+                                                .bg(on_bubble.opacity(if outgoing {
+                                                    0.16
+                                                } else {
+                                                    0.06
+                                                }))
+                                                .px(px(8.))
+                                                .py(px(4.))
+                                                .mb(px(2.))
+                                                .line_height(relative(1.3))
+                                        })
+                                        .text_size(px(11.5))
+                                        .opacity(0.9)
+                                        .when(!sender.is_empty(), |quote| {
+                                            quote.child(
+                                                div()
+                                                    .flex_none()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .truncate()
+                                                    .child(sender.to_owned()),
+                                            )
+                                        })
                                         .child(
-                                            message
-                                                .upload_percent
-                                                .map(|p| format!("Uploading · {p}%"))
-                                                .unwrap_or_else(|| "Waiting to upload…".into()),
+                                            div()
+                                                .min_w_0()
+                                                .when(one_line, |line| line.flex_1())
+                                                .truncate()
+                                                .when(sender.is_empty(), |line| line.italic())
+                                                .child(excerpt.to_owned()),
                                         )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "cancel-upload-{id}"
-                                            )))
-                                            .small()
-                                            .label("Cancel upload")
-                                            .tab_stop(stops)
-                                            .disabled(self.preview)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.cancel_upload(cancel_id.clone(), window, cx)
-                                            })),
-                                        ),
+                                        .test_support(),
                                 );
-                        } else if message.delivery != DeliveryState::Failed {
-                            content = content.child(
-                                h_flex()
-                                    .gap(px(2.))
-                                    .child(
-                                        Button::new(SharedString::from(format!("save-{id}")))
+                            }
+                            let message_font = theme::message_font(cx);
+                            // A few emoji on their own read as a reaction: show them large.
+                            let base = f32::from(self.preferences.appearance.message_size);
+                            let emoji_size = (message.kind == MessageKind::Text
+                                && message.attachment.is_none())
+                            .then(|| model::emoji_only_count(&message.body))
+                            .flatten()
+                            .map(|count| if count <= 3 { base * 2.6 } else { base * 1.7 });
+                            // An image shows the picture alone: its filename is in the
+                            // accessible label and the viewer, and only a caption is text.
+                            // A file shows as a card below; its name and size are not text.
+                            let image_text = match message.kind {
+                                MessageKind::Image => !message.body.trim().is_empty(),
+                                MessageKind::File => message.attachment.is_none(),
+                                _ => true,
+                            };
+                            content = content.when(image_text, |content| {
+                                content.child(
+                                    div()
+                                        .font_family(message_font)
+                                        .text_size(px(emoji_size.unwrap_or(base)))
+                                        .child(
+                                            TextView::markdown(
+                                                SharedString::from(format!(
+                                                    "message-{}",
+                                                    message.id
+                                                )),
+                                                match &message.rich {
+                                                    Some(rich) => model::rich_markdown(rich),
+                                                    _ if message.kind == MessageKind::Image => {
+                                                        model::plain_text(&message.body)
+                                                    }
+                                                    _ => model::plain_text(&model::message_text(
+                                                        message,
+                                                    )),
+                                                },
+                                            )
+                                            .selectable(true)
+                                            // Show the real destination; a label can disguise it.
+                                            .link_tooltip(|url, window, cx| {
+                                                let text = match model::mentioned_user(url) {
+                                                    Some(user) => SharedString::from(format!(
+                                                        "Show Profile · {user}"
+                                                    )),
+                                                    None => url.clone(),
+                                                };
+                                                gpui_kit::component::tooltip::Tooltip::new(text)
+                                                    .build(window, cx)
+                                            })
+                                            .on_link_click({
+                                                let weak = cx.weak_entity();
+                                                move |url, _, window, cx| {
+                                                    // A mention opens the person's profile beside the chat.
+                                                    if let Some(user) = model::mentioned_user(url) {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            let name = this
+                                                                .snapshot
+                                                                .members
+                                                                .iter()
+                                                                .find(|member| {
+                                                                    member.user_id == user
+                                                                })
+                                                                .map(|member| {
+                                                                    member.display_name.clone()
+                                                                })
+                                                                .filter(|name| !name.is_empty())
+                                                                .unwrap_or_else(|| user.clone());
+                                                            this.open_profile(
+                                                                user, name, window, cx,
+                                                            );
+                                                        });
+                                                        return;
+                                                    }
+                                                    if url::Url::parse(url).is_ok_and(|url| {
+                                                        matches!(
+                                                            url.scheme(),
+                                                            "https" | "http" | "mailto"
+                                                        )
+                                                    }) {
+                                                        cx.open_url(url);
+                                                    }
+                                                }
+                                            })
+                                            .when(
+                                                matches!(
+                                                    message.kind,
+                                                    MessageKind::Emote | MessageKind::Notice
+                                                ),
+                                                |text| text.italic(),
+                                            ),
+                                        ),
+                                )
+                            });
+                            if let Some(card) = self.link_preview_card(message, outgoing, cx) {
+                                content = content.child(card);
+                            }
+                            if message.edited {
+                                content = content.child(
+                                    div()
+                                        .id(SharedString::from(format!("edited-{}", message.id)))
+                                        .text_size(px(10.5))
+                                        .text_color(on_bubble_muted)
+                                        .child("Edited")
+                                        .test_support(),
+                                );
+                            }
+                            if let Some(attachment) = &message.attachment {
+                                let thumbnail = attachment.preview_png.as_ref().and_then(|bytes| {
+                                    crate::ui::attachments::render_png(bytes, cx)
+                                });
+                                let mut image_button = None;
+                                if message.kind == MessageKind::Image {
+                                    let id = message.id.clone();
+                                    let keyboard_id = id.clone();
+                                    let focus = self.image_focus(&id, cx).tab_stop(stops);
+                                    let mut button =
+                                        Button::new(SharedString::from(format!("image-{id}")))
                                             .ghost()
-                                            .size(px(24.))
-                                            .w(px(28.))
-                                            .h(px(28.))
+                                            .text_color(if outgoing {
+                                                cx.theme().primary_foreground
+                                            } else {
+                                                cx.theme().foreground
+                                            })
                                             .p_0()
-                                            .text_color(on_bubble)
+                                            .track_focus(&focus)
+                                            .tab_stop(stops)
+                                            .accessibility_label(format!(
+                                                "Open image {}",
+                                                attachment.filename
+                                            ))
+                                            .tooltip("Open Image · Space")
+                                            .disabled(message.event_id.is_none())
+                                            .capture_key_down(cx.listener(
+                                                move |this, event: &KeyDownEvent, window, cx| {
+                                                    if event.keystroke.key == "space"
+                                                        && !event.keystroke.modifiers.modified()
+                                                    {
+                                                        this.open_viewer(
+                                                            keyboard_id.clone(),
+                                                            in_thread,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_viewer(id.clone(), in_thread, window, cx)
+                                            }));
+                                    let shown = thumbnail.is_some();
+                                    if let Some(image) = thumbnail {
+                                        // Keep the picture's shape inside the box for the
+                                        // chosen size (Settings › Chat › Images).
+                                        let (max_w, max_h) = match self
+                                            .preferences
+                                            .chat
+                                            .preview_size
+                                        {
+                                            twayblade_core::conversation::PreviewSize::Default => {
+                                                (280., 180.)
+                                            }
+                                            twayblade_core::conversation::PreviewSize::Large => {
+                                                (560., 420.)
+                                            }
+                                        };
+                                        let size = image.size(0);
+                                        let (w, h) = (
+                                            (size.width.0 as f32).max(1.),
+                                            (size.height.0 as f32).max(1.),
+                                        );
+                                        let scale = (max_w / w).min(max_h / h);
+                                        button = button
+                                            .w(px(w * scale))
+                                            .h(px(h * scale))
+                                            .max_w_full()
+                                            .rounded(px(12.))
+                                            .child(
+                                                // GPUI clips to a box, not its
+                                                // corners: the picture rounds itself.
+                                                img(image)
+                                                    .size_full()
+                                                    .rounded(px(12.))
+                                                    .object_fit(ObjectFit::Contain),
+                                            );
+                                    } else if attachment.download_needed {
+                                        // Automatic download is off here (#174).
+                                        let load = message.id.clone();
+                                        button = button
+                                            .small()
                                             .icon(IconName::Download)
-                                            .accessibility_label("Save attachment")
-                                            .tab_stop(stops)
-                                            .tooltip("Save…")
-                                            .disabled(self.preview)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.save_attachment(
-                                                    id.clone(),
-                                                    filename.clone(),
-                                                    false,
-                                                    window,
-                                                    cx,
+                                            .label("Load Image")
+                                            .accessibility_label(format!(
+                                                "Load image {}",
+                                                attachment.filename
+                                            ))
+                                            .tooltip("Load Image")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.load_image(load.clone(), cx)
+                                            }));
+                                    } else {
+                                        // Still downloading or not previewable: hold the
+                                        // picture's place rather than naming the file.
+                                        let (w, h) = match self.preferences.chat.preview_size {
+                                            twayblade_core::conversation::PreviewSize::Default => {
+                                                (280., 180.)
+                                            }
+                                            twayblade_core::conversation::PreviewSize::Large => {
+                                                (560., 420.)
+                                            }
+                                        };
+                                        button = button
+                                            .w(px(w))
+                                            .h(px(h))
+                                            .max_w_full()
+                                            .rounded(px(12.))
+                                            .bg(cx.theme().secondary)
+                                            .child(
+                                                Icon::new(IconName::Image)
+                                                    .size(px(24.))
+                                                    .text_color(cx.theme().muted_foreground),
+                                            );
+                                    }
+                                    if self.reveal_image.as_ref() == Some(&message.id) {
+                                        let target = message.id.clone();
+                                        let weak = cx.weak_entity();
+                                        button = button.relative().child(
+                                            canvas(
+                                                move |bounds, window, cx| {
+                                                    window.request_autoscroll(bounds);
+                                                    window.defer(cx, move |_, cx| {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            if this.reveal_image.as_ref()
+                                                                == Some(&target)
+                                                            {
+                                                                this.reveal_image = None;
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    });
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .size_full(),
+                                        );
+                                    }
+                                    image_button = Some((button, shown));
+                                }
+                                let id = message.id.clone();
+                                let filename = attachment.filename.clone();
+                                let open_id = id.clone();
+                                let open_name = filename.clone();
+                                let cancel_id = id.clone();
+                                // Save and Open, as icon buttons in `color`.
+                                let actions = (message.delivery != DeliveryState::Queued
+                                    && message.delivery != DeliveryState::Failed)
+                                    .then(|| {
+                                        let preview = self.preview;
+                                        move |color: Hsla, cx: &mut Context<Self>| {
+                                            h_flex()
+                                                .flex_none()
+                                                .gap(px(2.))
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "save-{id}"
+                                                    )))
+                                                    .ghost()
+                                                    .size(px(24.))
+                                                    .w(px(28.))
+                                                    .h(px(28.))
+                                                    .p_0()
+                                                    .text_color(color)
+                                                    .icon(IconName::Download)
+                                                    .accessibility_label("Save attachment")
+                                                    .tab_stop(stops)
+                                                    .tooltip("Save…")
+                                                    .disabled(preview)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.save_attachment(
+                                                                id.clone(),
+                                                                filename.clone(),
+                                                                false,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )),
                                                 )
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("open-{open_id}")))
-                                            .ghost()
-                                            .size(px(24.))
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .p_0()
-                                            .text_color(on_bubble)
-                                            .icon(IconName::ExternalLink)
-                                            .accessibility_label("Open attachment")
-                                            .tab_stop(stops)
-                                            .tooltip("Open…")
-                                            .disabled(self.preview)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.save_attachment(
-                                                    open_id.clone(),
-                                                    open_name.clone(),
-                                                    true,
-                                                    window,
-                                                    cx,
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "open-{open_id}"
+                                                    )))
+                                                    .ghost()
+                                                    .size(px(24.))
+                                                    .w(px(28.))
+                                                    .h(px(28.))
+                                                    .p_0()
+                                                    .text_color(color)
+                                                    .icon(IconName::ExternalLink)
+                                                    .accessibility_label("Open attachment")
+                                                    .tab_stop(stops)
+                                                    .tooltip("Open…")
+                                                    .disabled(preview)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.save_attachment(
+                                                                open_id.clone(),
+                                                                open_name.clone(),
+                                                                true,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )),
                                                 )
-                                            })),
-                                    ),
-                            );
-                        }
-                    }
-                    content
-                }))
+                                        }
+                                    });
+                                match (image_button, actions) {
+                                    // A shown picture carries Save and Open over its
+                                    // corner while the message is hovered or focused.
+                                    (Some((button, true)), Some(actions)) => {
+                                        content = content.child(
+                                            div().relative().child(button).child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(6.))
+                                                    .right(px(6.))
+                                                    .rounded(px(8.))
+                                                    .bg(gpui_kit::black().opacity(0.55))
+                                                    .opacity(0.)
+                                                    .group_hover("message", |style| {
+                                                        style.opacity(1.)
+                                                    })
+                                                    .when(show_actions, |view| view.opacity(1.))
+                                                    .child(actions(gpui_kit::white(), cx)),
+                                            ),
+                                        );
+                                    }
+                                    (Some((button, _)), actions) => {
+                                        content = content.child(button);
+                                        if let Some(actions) = actions {
+                                            content = content.child(actions(on_bubble, cx));
+                                        }
+                                    }
+                                    // A file is a card: type tile, name and size, actions.
+                                    (None, actions) => {
+                                        content = content.child(
+                                            h_flex()
+                                                .min_w_0()
+                                                .gap(px(10.))
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .size(px(34.))
+                                                        .rounded(px(9.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(on_bubble.opacity(if outgoing {
+                                                            0.18
+                                                        } else {
+                                                            0.07
+                                                        }))
+                                                        .child(
+                                                            Icon::new(IconName::File)
+                                                                .size(px(16.))
+                                                                .text_color(on_bubble),
+                                                        ),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .line_height(relative(1.3))
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .child(attachment.filename.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .text_color(on_bubble_muted)
+                                                                .child(model::attachment_size(
+                                                                    attachment,
+                                                                )),
+                                                        ),
+                                                )
+                                                .when_some(actions, |card, actions| {
+                                                    card.child(actions(on_bubble, cx))
+                                                }),
+                                        );
+                                    }
+                                }
+                                if message.delivery == DeliveryState::Queued {
+                                    content = content.child(
+                                        h_flex()
+                                            .gap(px(8.))
+                                            .text_size(px(11.5))
+                                            .text_color(on_bubble_muted)
+                                            .child(
+                                                message
+                                                    .upload_percent
+                                                    .map(|p| format!("Uploading · {p}%"))
+                                                    .unwrap_or_else(|| "Waiting to upload…".into()),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "cancel-upload-{cancel_id}"
+                                                )))
+                                                .small()
+                                                .label("Cancel upload")
+                                                .tab_stop(stops)
+                                                .disabled(self.preview)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.cancel_upload(
+                                                            cancel_id.clone(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                )),
+                                            ),
+                                    );
+                                }
+                            }
+                            content
+                        }),
+                )
                 .into_any_element(),
             MessageKind::Undecryptable => h_flex()
                 .gap(px(7.))
@@ -568,12 +815,14 @@ impl MatrixApp {
         });
         let disabled =
             self.preview || pending || self.backend.is_none() || !self.snapshot.timeline_ready;
-        // Message actions sit beside the bubble and appear on hover, so the
-        // timeline is not doubled in height by a control under every message.
-        // The action buttons exist only for the message under the pointer or
-        // with keyboard focus, so screen readers do not step through four
-        // buttons per message (#156); elsewhere a same-size gap keeps layout.
-        let active = show_actions || self.hovered_message.as_deref() == Some(message.id.as_str());
+        // Message actions float beside the bubble on hover, so the timeline
+        // is not doubled in height by a control under every message and no
+        // width is held back for them. The buttons exist only for the message
+        // under the pointer or with keyboard focus, so screen readers do not
+        // step through four buttons per message (#156).
+        let active = show_actions
+            || self.hovered_message.as_deref() == Some(message.id.as_str())
+            || self.hovered_toolbar.as_deref() == Some(message.id.as_str());
         let hover_id = message.id.clone();
         let mut line = h_flex()
             .id(SharedString::from(format!("message-line-{}", message.id)))
@@ -589,6 +838,7 @@ impl MatrixApp {
                 }
             }))
             .group("message")
+            .relative()
             .max_w_full()
             .min_w_0()
             .items_center()
@@ -601,139 +851,146 @@ impl MatrixApp {
                 .opacity(delivery_opacity(message.delivery))
                 .child(bubble),
         );
-        // React and reply-in-thread share one small bar that appears on hover.
-        let mut actions = h_flex()
-            .flex_none()
-            .p(px(2.))
-            .gap(px(1.))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(gpui_kit::transparent_black())
-            .group_hover("message", |style| {
-                style
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-            })
-            .when(show_actions, |bar| {
-                bar.border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-            });
-        if message.event_id.is_some() || self.preview {
+        // `focus` keys the button's focus handle, which `ui::focus` looks up.
+        let action = |id: String,
+                      focus: String,
+                      icon: IconName,
+                      label: &'static str,
+                      cx: &mut Context<Self>| {
+            let focus = self.image_focus(&focus, cx).tab_stop(stops);
+            Button::new(SharedString::from(id))
+                .track_focus(&focus)
+                .tab_stop(stops)
+                .ghost()
+                // The composer's tool-button size: a comfortable pointer target.
+                .size(px(TOOLBAR_BUTTON))
+                .icon(icon)
+                .accessibility_label(label)
+                .tooltip(label)
+        };
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        // In the full-width styles the bar belongs to the whole row.
+        let mut row_toolbar = None;
+        if active && (message.event_id.is_some() || self.preview) {
             let message_id = message.id.clone();
-            let focus = self
-                .image_focus(&format!("reaction-action-{}", message.id), cx)
-                .tab_stop(stops);
-            actions = actions.child(if active {
-                div()
-                    .flex_none()
-                    .opacity(0.)
-                    .group_hover("message", |style| style.opacity(1.))
-                    .when(show_actions, |view| view.opacity(1.))
-                    .child(
-                        Button::new(SharedString::from(format!("add-reaction-{}", message.id)))
-                            .track_focus(&focus)
-                            .tab_stop(stops)
-                            .ghost()
-                            .small()
-                            .icon(IconName::FaceSlightlySmiling)
-                            .accessibility_label("Add reaction")
-                            .tooltip("Add reaction")
-                            .disabled(!self.preview && disabled)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_emoji(Some(message_id.clone()), window, cx)
-                            })),
-                    )
-                    .into_any_element()
-            } else {
-                div().flex_none().size_6().into_any_element()
-            });
+            buttons.push(
+                action(
+                    format!("add-reaction-{}", message.id),
+                    format!("reaction-action-{}", message.id),
+                    IconName::FaceSlightlySmiling,
+                    "Add reaction",
+                    cx,
+                )
+                .disabled(!self.preview && disabled)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_emoji(Some(message_id.clone()), window, cx)
+                }))
+                .into_any_element(),
+            );
         }
-        if !in_thread && message.event_id.is_some() {
+        if active && !in_thread && message.event_id.is_some() {
             let id = message.id.clone();
-            let focus = self
-                .image_focus(&format!("reply-action-{id}"), cx)
-                .tab_stop(stops);
-            actions = actions.child(if active {
-                div()
-                    .opacity(0.)
-                    .group_hover("message", |style| style.opacity(1.))
-                    .when(show_actions, |view| view.opacity(1.))
-                    .child(
-                        Button::new(SharedString::from(format!("reply-to-{id}")))
-                            .track_focus(&focus)
-                            .tab_stop(stops)
-                            .ghost()
-                            .small()
-                            .icon(IconName::CornerUpLeft)
-                            .accessibility_label("Reply")
-                            .tooltip("Reply")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.start_reply(id.clone(), window, cx)
-                            })),
-                    )
-                    .into_any_element()
-            } else {
-                div().flex_none().size_6().into_any_element()
-            });
+            buttons.push(
+                action(
+                    format!("reply-to-{id}"),
+                    format!("reply-action-{id}"),
+                    IconName::CornerUpLeft,
+                    "Reply",
+                    cx,
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.start_reply(id.clone(), window, cx)
+                    }),
+                )
+                .into_any_element(),
+            );
         }
-        if message.editable
+        if active
+            && message.editable
             && let Some(event_id) = message.event_id.clone()
         {
-            let focus = self
-                .image_focus(&format!("edit-action-{}", message.id), cx)
-                .tab_stop(stops);
-            actions = actions.child(if active {
-                div()
-                    .opacity(0.)
-                    .group_hover("message", |style| style.opacity(1.))
-                    .when(show_actions, |view| view.opacity(1.))
-                    .child(
-                        Button::new(SharedString::from(format!("edit-{}", message.id)))
-                            .track_focus(&focus)
-                            .tab_stop(stops)
-                            .ghost()
-                            .small()
-                            .icon(IconName::Pencil)
-                            .accessibility_label("Edit message")
-                            .tooltip("Edit")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.start_edit(event_id.clone(), in_thread, window, cx)
-                            })),
-                    )
-                    .into_any_element()
-            } else {
-                div().flex_none().size_6().into_any_element()
-            });
+            buttons.push(
+                action(
+                    format!("edit-{}", message.id),
+                    format!("edit-action-{}", message.id),
+                    IconName::Pencil,
+                    "Edit message",
+                    cx,
+                )
+                .tooltip("Edit")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.start_edit(event_id.clone(), in_thread, window, cx)
+                }))
+                .into_any_element(),
+            );
         }
-        if !in_thread && message.event_id.is_some() {
+        if active && !in_thread && message.event_id.is_some() {
             let id = message.id.clone();
-            let focus = self
-                .image_focus(&format!("thread-action-{id}"), cx)
-                .tab_stop(stops);
-            actions = actions.child(if active {
-                div()
-                    .opacity(0.)
-                    .group_hover("message", |style| style.opacity(1.))
-                    .when(show_actions, |view| view.opacity(1.))
-                    .child(
-                        Button::new(SharedString::from(format!("reply-thread-{id}")))
-                            .track_focus(&focus)
-                            .tab_stop(stops)
-                            .ghost()
-                            .small()
-                            .icon(IconName::MessagesSquare)
-                            .accessibility_label("Reply in Thread")
-                            .tooltip("Reply in Thread")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_thread(id.clone(), window, cx)
-                            })),
-                    )
-                    .into_any_element()
-            } else {
-                div().flex_none().size_6().into_any_element()
-            });
+            buttons.push(
+                action(
+                    format!("reply-thread-{id}"),
+                    format!("thread-action-{id}"),
+                    IconName::MessagesSquare,
+                    "Reply in Thread",
+                    cx,
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_thread(id.clone(), window, cx)
+                    }),
+                )
+                .into_any_element(),
+            );
         }
-        line = line.child(actions);
+        if !buttons.is_empty() {
+            let toolbar = h_flex()
+                .p(px(2.))
+                .gap(px(1.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().popover)
+                .shadow_md()
+                .children(buttons);
+            // Bubbles float it just past the bubble's far edge; the full-width
+            // styles float it over the row's right end, as Slack does. Its own
+            // hover zone starts at the message's edge, so the pointer can move
+            // onto it without the bar closing.
+            let toolbar_id = message.id.clone();
+            let zone = div()
+                .id(SharedString::from(format!(
+                    "message-toolbar-{}",
+                    message.id
+                )))
+                .absolute()
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.hovered_toolbar = Some(toolbar_id.clone());
+                        cx.notify();
+                    } else if this.hovered_toolbar.as_deref() == Some(toolbar_id.as_str()) {
+                        this.hovered_toolbar = None;
+                        cx.notify();
+                    }
+                }))
+                .child(toolbar)
+                .test_support();
+            // Beside a bubble the bar shares its top edge; on a text row it is
+            // centred on the first line.
+            let gap = px(TOOLBAR_GAP);
+            match (surface, outgoing) {
+                (true, false) => line = line.child(zone.top_0().left(relative(1.)).pl(gap)),
+                (true, true) => line = line.child(zone.top_0().right(relative(1.)).pr(gap)),
+                (false, _) => {
+                    let first_line =
+                        f32::from(self.preferences.appearance.message_size) * MESSAGE_LINE_HEIGHT;
+                    row_toolbar = Some(
+                        zone.top(px((first_line - TOOLBAR_HEIGHT) / 2.))
+                            .right(px(4.)),
+                    )
+                }
+            }
+        }
         // IRC and always-on Minimal show the time in a left column instead.
         if self.preferences.chat.style != ChatStyle::Irc && !self.time_gutter() {
             line = line.child(
@@ -753,38 +1010,76 @@ impl MatrixApp {
         }
         row = row.child(line.test_support());
         if !message.reactions.is_empty() {
-            let mut chips = h_flex().gap(px(4.)).flex_wrap();
+            // In Bubbles the chips tuck under the bubble's lower edge, ringed in
+            // the background colour, so they read as part of that message.
+            let tucked = surface;
+            let mut chips = h_flex()
+                .gap(px(4.))
+                .flex_wrap()
+                .when(tucked, |chips| chips.mt(px(-11.)).px(px(10.)));
             for reaction in &message.reactions {
                 let id = message.id.clone();
                 let key = reaction.key.clone();
-                let action = if reaction.mine { "Remove" } else { "Add" };
+                let mine = reaction.mine;
+                let action = if mine { "Remove" } else { "Add" };
                 let reacted_by = self.reacted_by(reaction);
-                chips = chips.child(
-                    Button::new(SharedString::from(format!("reaction-{}-{}", id, key)))
-                        .outline()
-                        .xsmall()
-                        .h(px(24.))
-                        .px(px(7.))
-                        .rounded(px(10.))
-                        .label(format!("{} {}", key, reaction.count))
-                        .selected(reaction.mine)
-                        .toggled(reaction.mine)
-                        .tab_stop(stops)
-                        .accessibility_label(format!("{action} {key} reaction. {reacted_by}"))
-                        .tooltip(reacted_by)
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.timeline_action(
-                                id.clone(),
-                                TimelineAction::React {
-                                    message: id.clone(),
-                                    key: key.clone(),
-                                },
-                                window,
-                                cx,
+                let chip = Button::new(SharedString::from(format!("reaction-{}-{}", id, key)))
+                    .outline()
+                    .xsmall()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(12.))
+                    // The emoji at a size where its shape reads (at the label
+                    // size 👀 looked like "99"), the count at label size.
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .line_height(px(18.))
+                                    .child(key.clone()),
                             )
-                        })),
-                );
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(reaction.count.to_string()),
+                            ),
+                    )
+                    .selected(reaction.mine)
+                    .toggled(reaction.mine)
+                    .tab_stop(stops)
+                    .accessibility_label(format!("{action} {key} reaction. {reacted_by}"))
+                    .tooltip(reacted_by)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.timeline_action(
+                            id.clone(),
+                            TimelineAction::React {
+                                message: id.clone(),
+                                key: key.clone(),
+                            },
+                            window,
+                            cx,
+                        )
+                    }));
+                chips = chips.child(if tucked {
+                    div()
+                        .rounded(px(14.))
+                        .p(px(2.))
+                        .bg(cx.theme().background)
+                        // Your own reaction keeps its selected fill.
+                        .child(if mine {
+                            chip
+                        } else {
+                            chip.bg(cx.theme().background)
+                        })
+                        .into_any_element()
+                } else {
+                    chip.into_any_element()
+                });
             }
             row = row.child(chips);
         }
@@ -881,6 +1176,26 @@ impl MatrixApp {
                 message.id
             )))
             .w_full()
+            .relative()
+            // Minimal marks the message its floating toolbar acts on with a
+            // faint fill reaching a little past the text (IRC lines have their
+            // own); Bubbles has the bubble itself.
+            .when(
+                active && self.preferences.chat.style == ChatStyle::Minimal,
+                |view| {
+                    // First child, so it paints beneath the message.
+                    view.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(-6.))
+                            .right(px(-6.))
+                            .rounded(px(6.))
+                            .bg(cx.theme().secondary.opacity(0.5)),
+                    )
+                },
+            )
             .when(swipeable, |view| {
                 view.on_hover(cx.listener(move |this, hovered: &bool, _, _| {
                     if *hovered {
@@ -895,6 +1210,7 @@ impl MatrixApp {
             } else {
                 row.test_support().into_any_element()
             })
+            .children(row_toolbar)
             .context_menu(self.message_menu(message, in_thread, cx))
             .into_any_element()
     }
@@ -1052,14 +1368,20 @@ impl MatrixApp {
             menu = menu.separator();
             if readable {
                 let body = body.clone();
-                menu = menu.item(PopupMenuItem::new("Copy Text").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(body.clone()))
-                }));
+                menu = menu.item(
+                    PopupMenuItem::new("Copy Text").on_click(move |_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(body.clone()));
+                        crate::ui::toast("Text copied", window, cx);
+                    }),
+                );
             }
             if let Some(link) = link.clone() {
-                menu = menu.item(PopupMenuItem::new("Copy Link").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()))
-                }));
+                menu = menu.item(
+                    PopupMenuItem::new("Copy Link").on_click(move |_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                        crate::ui::toast("Link copied", window, cx);
+                    }),
+                );
             }
             if editable && let Some(event_id) = event_id.clone() {
                 let (edit_view, edit_event) = (weak.clone(), event_id.clone());
@@ -1192,6 +1514,48 @@ impl MatrixApp {
             .into_any_element()
     }
 
+    /// A folded run of membership changes as one line ("Robin, Sam and 2
+    /// others joined · Kai left"); clicking it lists each change.
+    fn membership_summary_line(
+        &self,
+        run: &[crate::backend::Message],
+        in_thread: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let first = run[0].id.clone();
+        let text = membership_summary(run, &self.snapshot.user_id);
+        let last = run.last().expect("a run has messages");
+        Button::new(SharedString::from(format!("membership-summary-{first}")))
+            .text()
+            .h_auto()
+            .p_0()
+            .w_full()
+            .justify_start()
+            .accessibility_label(format!("{text}. Show each change"))
+            .tooltip("Show Each Change")
+            .child(
+                h_flex()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(self.membership_indent()))
+                    .py(px(1.))
+                    .gap(px(6.))
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(div().min_w_0().truncate().child(text))
+                    .child(Icon::new(IconName::ChevronDown).size(px(12.)))
+                    // The run's last change may be the latest event; it still
+                    // reports being seen for the read receipt.
+                    .children(self.latest_visibility(last, in_thread, cx)),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.expanded_memberships.insert(first.clone());
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     /// Left inset of message text: the avatar gutter in Minimal, the time and
     /// name columns in IRC, the avatar plus the sender-name inset in Bubbles.
     fn membership_indent(&self) -> f32 {
@@ -1200,8 +1564,8 @@ impl MatrixApp {
             ChatStyle::Minimal if avatars => 32. + 10.,
             ChatStyle::Minimal => 0.,
             ChatStyle::Irc => 38. + 10. + 120. + 10.,
-            ChatStyle::Bubbles if avatars => 26. + 8. + 10.,
-            ChatStyle::Bubbles => 10.,
+            ChatStyle::Bubbles if avatars => 28. + 8. + 12.,
+            ChatStyle::Bubbles => 12.,
         }
     }
 
@@ -1324,10 +1688,32 @@ impl MatrixApp {
                     .test_support(),
             );
         }
-        // Membership changes: quiet lines, no avatar or name header.
+        // Membership changes: quiet lines, no avatar or name header. A run of
+        // three or more folds into one summary line until it is opened.
         if first.kind == MessageKind::Membership {
-            for message in &messages[range] {
+            let run = &messages[range];
+            if run.len() >= MEMBERSHIP_FOLD && !self.expanded_memberships.contains(&first.id) {
+                return group
+                    .child(self.membership_summary_line(run, in_thread, cx))
+                    .into_any_element();
+            }
+            for message in run {
                 group = group.child(self.membership_line(message, in_thread, cx));
+            }
+            if run.len() >= MEMBERSHIP_FOLD {
+                let id = first.id.clone();
+                group = group.child(
+                    div().pl(px(self.membership_indent())).child(
+                        Button::new(SharedString::from(format!("membership-fold-{}", first.id)))
+                            .text()
+                            .xsmall()
+                            .label("Show less")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.expanded_memberships.remove(&id);
+                                cx.notify();
+                            })),
+                    ),
+                );
             }
             return group.into_any_element();
         }
@@ -1539,8 +1925,9 @@ impl MatrixApp {
                 .max_w(px(BUBBLE_MAX_WIDTH))
                 .items_end()
                 .gap(px(2.));
-            for message in messages {
-                column = column.child(self.message_body(message, true, in_thread, cx));
+            for (index, message) in messages.iter().enumerate() {
+                let run = Run::at(index, messages.len());
+                column = column.child(self.message_body_in(message, true, in_thread, run, cx));
                 let label = match message.delivery {
                     DeliveryState::Queued => "Sending…",
                     _ if latest_own.as_ref() == Some(&message.id)
@@ -1568,9 +1955,9 @@ impl MatrixApp {
         let name = first.display_name.clone();
         let avatar_button = Button::new(SharedString::from(format!("avatar-{}", first.id)))
             .ghost()
-            .size(px(26.))
+            .size(px(28.))
             .p_0()
-            .rounded(px(13.))
+            .rounded(px(14.))
             .tooltip(format!("Open profile of {}", first.display_name))
             // The name beside it is the one control screen readers and Tab
             // reach; the avatar repeats it for the pointer only.
@@ -1580,8 +1967,8 @@ impl MatrixApp {
                 first.sender_avatar.as_deref(),
                 &first.sender,
                 &first.display_name,
-                26.,
-                13.,
+                28.,
+                14.,
                 cx,
             ))
             .on_click(cx.listener({
@@ -1595,34 +1982,44 @@ impl MatrixApp {
             .max_w(px(BUBBLE_MAX_WIDTH))
             .gap(px(2.))
             .child(
-                h_flex().pl(px(10.)).gap(px(6.)).items_baseline().child(
-                    Button::new(SharedString::from(format!("sender-{}", first.id)))
-                        .text()
-                        .p_0()
-                        .h_auto()
-                        .tab_stop(sender_stop)
-                        .accessibility_label(format!("Open profile of {name}"))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(cx.theme().foreground)
-                                .child(name.clone()),
-                        )
-                        .tooltip(first.sender.clone())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_profile(id.clone(), name.clone(), window, cx)
-                        })),
-                ),
+                h_flex()
+                    .pl(px(12.))
+                    .pb(px(1.))
+                    .gap(px(6.))
+                    .items_baseline()
+                    .child(
+                        Button::new(SharedString::from(format!("sender-{}", first.id)))
+                            .text()
+                            .p_0()
+                            .h_auto()
+                            .tab_stop(sender_stop)
+                            .accessibility_label(format!("Open profile of {name}"))
+                            .child(
+                                // The sender's own colour, as on their avatar, so
+                                // runs from different people tell apart at a glance.
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::avatar_text_color(&first.sender, cx))
+                                    .child(name.clone()),
+                            )
+                            .tooltip(first.sender.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_profile(id.clone(), name.clone(), window, cx)
+                            })),
+                    ),
             );
-        for message in messages {
-            column = column.child(self.message_body(message, false, in_thread, cx));
+        for (index, message) in messages.iter().enumerate() {
+            let run = Run::at(index, messages.len());
+            column = column.child(self.message_body_in(message, false, in_thread, run, cx));
         }
         group
             .child(
+                // The avatar heads the run beside the name, so reactions and
+                // thread links below the last bubble do not push it out of line.
                 h_flex()
                     .w_full()
-                    .items_end()
+                    .items_start()
                     .gap(px(8.))
                     .when(self.preferences.chat.avatars, |row| {
                         row.child(avatar_button)
@@ -1679,6 +2076,71 @@ pub(crate) fn membership_text(message: &crate::backend::Message, own_user: &str)
         KnockRetracted => format!("{subject} withdrew the request to join"),
         KnockDenied => format!("{actor} declined the request from {target}"),
     }
+}
+
+/// One line for a run of membership changes: names per kind of change, two
+/// at most before "and N others", the kinds joined with " · ".
+pub(crate) fn membership_summary(run: &[crate::backend::Message], own_user: &str) -> String {
+    use twayblade_core::conversation::MembershipKind::*;
+    let mut joined: Vec<String> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+    let mut invited: Vec<String> = Vec::new();
+    let mut other = 0usize;
+    for message in run {
+        let Some(change) = &message.membership else {
+            continue;
+        };
+        let name = if change.target == own_user {
+            "You".to_owned()
+        } else {
+            change.target_name.clone()
+        };
+        let bucket = match change.kind {
+            Joined | InvitationAccepted | KnockAccepted => &mut joined,
+            Left => &mut left,
+            Invited => &mut invited,
+            _ => {
+                other += 1;
+                continue;
+            }
+        };
+        if !bucket.contains(&name) {
+            bucket.push(name);
+        }
+    }
+    let names = |names: &[String]| match names {
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, rest @ ..] => format!(
+            "{a}, {b} and {} other{}",
+            rest.len(),
+            if rest.len() == 1 { "" } else { "s" }
+        ),
+        [] => String::new(),
+    };
+    let mut parts = Vec::new();
+    if !joined.is_empty() {
+        parts.push(format!("{} joined", names(&joined)));
+    }
+    if !left.is_empty() {
+        parts.push(format!("{} left", names(&left)));
+    }
+    if !invited.is_empty() {
+        // The people invited, not who invited them.
+        let one = invited.len() == 1 && invited[0] != "You";
+        parts.push(format!(
+            "{} {} invited",
+            names(&invited),
+            if one { "was" } else { "were" }
+        ));
+    }
+    if other > 0 {
+        parts.push(format!(
+            "{other} other change{}",
+            if other == 1 { "" } else { "s" }
+        ));
+    }
+    parts.join(" · ")
 }
 
 /// What a screen reader announces for one message: who, when, what, and its
@@ -1795,12 +2257,57 @@ mod tests {
     }
 
     #[test]
+    fn bubbles_join_only_inside_a_run() {
+        use super::Run;
+        // (top, bottom) corners joined on the sender's side.
+        let joins = |run: Run| (run.joins(true), run.joins(false));
+        assert_eq!(Run::at(0, 1), Run::Single);
+        assert_eq!(joins(Run::at(0, 1)), (false, false));
+        assert_eq!(joins(Run::at(0, 3)), (false, true));
+        assert_eq!(joins(Run::at(1, 3)), (true, true));
+        assert_eq!(joins(Run::at(2, 3)), (true, false));
+    }
+
+    #[test]
     fn unsent_messages_are_dimmed() {
         assert_eq!(delivery_opacity(DeliveryState::Queued), 0.6);
         assert_eq!(delivery_opacity(DeliveryState::Failed), 0.6);
         assert_eq!(delivery_opacity(DeliveryState::Sent), 1.0);
         assert_eq!(delivery_opacity(DeliveryState::Remote), 1.0);
     }
+    #[test]
+    fn folded_membership_runs_summarise_by_kind() {
+        use twayblade_core::conversation::{Membership, MembershipKind::*};
+        let change = |kind, target: &str, name: &str| crate::backend::Message {
+            kind: MessageKind::Membership,
+            membership: Some(Membership {
+                kind,
+                target: target.into(),
+                target_name: name.into(),
+            }),
+            ..Default::default()
+        };
+        let me = "@me:example.org";
+        let run = [
+            change(Joined, "@robin", "Robin"),
+            change(Joined, "@sam", "Sam"),
+            change(Joined, "@kai", "Kai"),
+            change(Joined, "@robin", "Robin"),
+            change(InvitationAccepted, "@mira", "Mira"),
+            change(Left, "@alex", "Alex"),
+            change(Invited, me, "Me"),
+            change(Kicked, "@zed", "Zed"),
+        ];
+        assert_eq!(
+            super::membership_summary(&run, me),
+            "Robin, Sam and 2 others joined · Alex left · You were invited · 1 other change"
+        );
+        assert_eq!(
+            super::membership_summary(&run[..2], me),
+            "Robin and Sam joined"
+        );
+    }
+
     #[test]
     fn membership_lines_name_who_did_what() {
         use twayblade_core::conversation::{Membership, MembershipKind};

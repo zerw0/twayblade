@@ -758,6 +758,15 @@ impl MatrixApp {
         } else {
             format!("Focus on {name}")
         };
+        // The tile's controls appear with the pointer, as in FaceTime and
+        // Meet, and each one on keyboard focus; they stay while the tile is
+        // focused or its menu is open.
+        let tile_group = SharedString::from(format!(
+            "call-tile-group-{}-{}",
+            participant.user_id, participant.device_id
+        ));
+        let menu_open = self.call_menu.as_deref() == Some(participant.id.as_str());
+        let hide = (!focused && !menu_open).then(|| tile_group.clone());
         let focus_button = Button::new(SharedString::from(format!(
             "call-focus-{}-{}",
             participant.user_id, participant.device_id
@@ -776,6 +785,7 @@ impl MatrixApp {
             .size(px(12.)),
         )
         .accessibility_label(focus_label)
+        .map(|button| reveal_on_hover(button, hide.clone()))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.call_focus = if this.call_focus.as_ref() == Some(&key) {
                 None
@@ -790,7 +800,7 @@ impl MatrixApp {
             .right(px(6.))
             .gap(px(4.))
             .when(!local, |row| {
-                row.child(self.tile_menu(participant, &name, cx))
+                row.child(self.tile_menu(participant, &name, hide.clone(), cx))
             })
             .child(focus_button);
         let playback = participant.playback;
@@ -825,6 +835,8 @@ impl MatrixApp {
             )))
             .role(Role::Group)
             .aria_label(spoken)
+            .test_support()
+            .group(tile_group)
             .relative()
             .flex_none()
             .w(px(width))
@@ -879,6 +891,7 @@ impl MatrixApp {
         &self,
         participant: &Participant,
         name: &str,
+        hide: Option<SharedString>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use gpui_kit::component::{popover::Popover, slider::Slider};
@@ -895,7 +908,8 @@ impl MatrixApp {
             .bg(gpui_kit::black().opacity(0.55))
             .text_color(gpui_kit::white())
             .icon(Icon::new(IconName::Ellipsis).size(px(12.)))
-            .accessibility_label(format!("Volume and mute for {name}"));
+            .accessibility_label(format!("Volume and mute for {name}"))
+            .map(|button| reveal_on_hover(button, hide));
         let (change_weak, change_id) = (weak.clone(), id.clone());
         Popover::new(SharedString::from(format!("call-menu-{id}")))
             .anchor(Anchor::TopRight)
@@ -2919,4 +2933,16 @@ fn preview_screen(width: u32, height: u32) -> Option<twayblade_core::calls::Vide
         }
     }
     twayblade_core::calls::VideoFrame::new(width, height, 0, 0, bgra).ok()
+}
+
+/// Hide a call-tile control until the pointer is over its tile (`group`) or
+/// the control has keyboard focus; `None` leaves it shown.
+fn reveal_on_hover(button: Button, group: Option<SharedString>) -> Button {
+    match group {
+        Some(group) => button
+            .opacity(0.)
+            .group_hover(group, |style| style.opacity(1.))
+            .focus_visible(|style| style.opacity(1.)),
+        None => button,
+    }
 }

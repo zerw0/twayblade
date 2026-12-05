@@ -1230,6 +1230,7 @@ impl Backend {
             twayblade_core::security::SecurityError::Setup => "Secure backup could not be set up. Verify this device before trying again.",
             twayblade_core::security::SecurityError::Recovery => "Recovery failed. Check your recovery key or passphrase and connection.",
             twayblade_core::security::SecurityError::Verification => "Verification could not be completed. Start again on both devices.",
+            twayblade_core::security::SecurityError::NoSignedSession => "None of your other sessions can approve this one. Use your recovery key instead.",
             twayblade_core::security::SecurityError::DeviceAuthentication => "The device could not be signed out. Check your password or your server’s authentication requirements.",
         }))?;
         let state = self

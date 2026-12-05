@@ -336,6 +336,16 @@ pub(super) struct MatrixApp {
     pub account_edit_busy: bool,
     /// The message under the pointer; only it renders its action buttons.
     pub hovered_message: Option<String>,
+    /// The message whose floating action bar is under the pointer, which
+    /// keeps the bar open after the pointer leaves the message itself.
+    pub hovered_toolbar: Option<String>,
+    /// Sample data only: show the shown room as still loading.
+    pub preview_room_loading: bool,
+    /// Folded membership runs the reader opened, by their first message.
+    pub expanded_memberships: std::collections::HashSet<String>,
+    /// Each sidebar badge's last count and when it changed, so a new count
+    /// rolls into place once (ui::rolling_badge).
+    pub badge_counts: std::cell::RefCell<HashMap<String, (u64, Option<std::time::Instant>)>>,
     /// Two-finger swipe-to-reply state (ui/swipe_reply.rs).
     pub(crate) swipe: crate::ui::swipe_reply::SwipeReply,
     /// Voice messages (#184): a recording in progress, the message playing,
@@ -606,7 +616,8 @@ impl MatrixApp {
         });
         let emoji_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji or shortcode"));
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversations"));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search or run a command"));
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Message")
@@ -810,6 +821,10 @@ impl MatrixApp {
             notification_keyword: cx.new(|cx| InputState::new(window, cx).placeholder("Keyword")),
             account_edit_busy: false,
             hovered_message: None,
+            hovered_toolbar: None,
+            preview_room_loading: false,
+            expanded_memberships: Default::default(),
+            badge_counts: Default::default(),
             swipe: Default::default(),
             voice_recorder: None,
             voice_starting: false,

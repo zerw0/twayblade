@@ -60,9 +60,15 @@ impl MatrixApp {
             unread,
         } = tile;
         let palette = theme::palette(cx);
-        let (bg, fg) = match fill {
-            Some(fill) => (fill, palette.on_avatar),
-            None => (cx.theme().secondary, cx.theme().foreground),
+        // The selected space shows its colour in full; the others a tint of it
+        // with the initials in that colour, as the sidebar's room tiles do.
+        let (bg, fg) = match (fill, selected) {
+            (Some(fill), true) => (fill, palette.on_avatar),
+            (Some(fill), false) => (
+                fill.opacity(if cx.theme().is_dark() { 0.26 } else { 0.16 }),
+                crate::theme::avatar_text_color(space.as_deref().unwrap_or_default(), cx),
+            ),
+            (None, _) => (cx.theme().secondary, cx.theme().foreground),
         };
         let element_id = SharedString::from(match &space {
             Some(id) => format!("space-{id}"),
@@ -79,8 +85,8 @@ impl MatrixApp {
             (false, true) => format!("{name}, {unread} unread"),
             (false, false) => name,
         };
-        // A bar on the rail's left edge marks the selection (tall) or unread (short),
-        // and the tile itself never changes shape.
+        // A pill just inside the rail's left edge marks the selection (tall) or
+        // unread (short); inset, so the window's edge never clips it.
         let bar = if selected {
             24.
         } else if unread > 0 {
@@ -96,11 +102,11 @@ impl MatrixApp {
             .child(
                 div()
                     .absolute()
-                    .left_0()
+                    .left(px(4.))
                     .top(px((36. - bar) / 2.))
                     .w(px(3.))
                     .h(px(bar))
-                    .rounded_r(px(3.))
+                    .rounded_full()
                     .bg(cx.theme().foreground),
             )
             .child(
@@ -127,7 +133,6 @@ impl MatrixApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(!selected, |tile| tile.opacity(0.85))
                             .child(content),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -360,8 +365,12 @@ impl MatrixApp {
                 .flex()
                 .items_center()
                 .justify_center()
+                // Two-line rows give the room a tile in its own identity
+                // colour (as its avatar would have), keeping # or the lock so
+                // public and private rooms still read apart.
                 .when(two_lines, |tile| {
-                    tile.rounded_full().bg(cx.theme().secondary)
+                    tile.rounded(px(8.)).bg(crate::theme::avatar_color(&room.id)
+                        .opacity(if cx.theme().is_dark() { 0.24 } else { 0.14 }))
                 })
                 .child(
                     Icon::new(if room.public {
@@ -370,7 +379,11 @@ impl MatrixApp {
                         IconName::Lock
                     })
                     .size(px(if two_lines { 15. } else { 13. }))
-                    .text_color(muted),
+                    .text_color(if two_lines {
+                        crate::theme::avatar_text_color(&room.id, cx)
+                    } else {
+                        muted
+                    }),
                 )
                 .into_any_element()
         };
@@ -378,11 +391,11 @@ impl MatrixApp {
         let badge =
             (!selected && !room.muted && (room.mentions > 0 || room.unread > 0)).then(|| {
                 if room.mentions > 0 {
-                    badge(room.mentions, cx)
+                    self.rolling_badge(&format!("mentions-{}", room.id), room.mentions, cx)
                         .bg(cx.theme().primary)
                         .text_color(cx.theme().primary_foreground)
                 } else {
-                    badge(room.unread, cx)
+                    self.rolling_badge(&format!("unread-{}", room.id), room.unread, cx)
                 }
             });
         // With previews on, a second line shows the latest message.
@@ -437,7 +450,6 @@ impl MatrixApp {
                     .gap(px(if two_lines { 10. } else { 8. }))
                     .rounded(px(6.))
                     .when(selected, |row| row.bg(palette.selection))
-                    .when(room.muted && !selected, |row| row.opacity(0.55))
                     .text_color(cx.theme().foreground)
                     .child(icon)
                     .child(
@@ -452,6 +464,9 @@ impl MatrixApp {
                                     .when(unread || selected, |name| {
                                         name.font_weight(FontWeight::SEMIBOLD)
                                     })
+                                    // Muted rooms step back in colour, not by
+                                    // fading, so the name stays readable.
+                                    .when(room.muted && !selected, |name| name.text_color(muted))
                                     .child(room.name.clone()),
                             )
                             .when(two_lines, |column| {
@@ -471,7 +486,15 @@ impl MatrixApp {
                                 )
                             }),
                     )
-                    .children(badge),
+                    .children(badge)
+                    .when(room.muted, |row| {
+                        row.child(
+                            Icon::new(IconName::BellOff)
+                                .flex_none()
+                                .size(px(12.))
+                                .text_color(muted),
+                        )
+                    }),
                 SharedString::from(format!("room-hover-{}", room.id)),
                 hovered && !selected,
                 leaving && !selected,
@@ -1108,14 +1131,14 @@ impl MatrixApp {
 
     pub(crate) fn sidebar_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let query = self.search.read(cx).value().to_lowercase();
+        // The title-bar search lists matching conversations in its own panel
+        // (ui/spotlight.rs), so typing there leaves the sidebar as it is.
         let selected_space = self
             .snapshot
             .spaces
             .iter()
             .find(|space| Some(&space.id) == self.navigation.selected_space.as_ref());
         let subspaces = selected_space
-            .filter(|_| query.is_empty())
             .map(|space| crate::model::Navigation::child_spaces(space, &self.snapshot))
             .unwrap_or_default();
         let visible: Vec<Room> = self
@@ -1123,22 +1146,16 @@ impl MatrixApp {
             .rooms
             .iter()
             .filter(|room| {
-                // A query finds conversations everywhere (Home, every space,
-                // DMs), not only in the space currently shown.
                 !room.is_space
-                    && if query.is_empty() {
-                        self.navigation.room_visible(&room.id, &self.snapshot)
-                            && (room.archived
-                                || selected_space.is_none_or(|space| {
-                                    crate::model::Navigation::room_in_space_group(
-                                        space,
-                                        &room.id,
-                                        &self.snapshot,
-                                    )
-                                }))
-                    } else {
-                        room.name.to_lowercase().contains(&query)
-                    }
+                    && self.navigation.room_visible(&room.id, &self.snapshot)
+                    && (room.archived
+                        || selected_space.is_none_or(|space| {
+                            crate::model::Navigation::room_in_space_group(
+                                space,
+                                &room.id,
+                                &self.snapshot,
+                            )
+                        }))
             })
             .cloned()
             .collect();
@@ -1150,11 +1167,6 @@ impl MatrixApp {
             .find(|space| Some(&space.id) == selected)
             .map(|space| space.name.clone())
             .unwrap_or_else(|| "Home".into());
-        let title = if query.is_empty() {
-            title
-        } else {
-            "All conversations".into()
-        };
         let mut list = v_flex()
             .id("room-list")
             .flex_1()
@@ -1222,9 +1234,7 @@ impl MatrixApp {
             }
         }
         if visible.is_empty() && subspaces.is_empty() {
-            let empty = if !query.is_empty() {
-                "No conversations match your search."
-            } else if self.snapshot.spaces_loaded {
+            let empty = if self.snapshot.spaces_loaded {
                 "No conversations here yet."
             } else {
                 "Organizing your rooms…"

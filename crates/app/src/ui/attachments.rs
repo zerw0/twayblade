@@ -270,13 +270,17 @@ impl MatrixApp {
                         window,
                         cx,
                         move |backend| backend.media_action(room, account, message, Some(path)),
-                        move |this, result, _, cx| {
+                        move |this, result, window, cx| {
                             if this.snapshot.account_instance != account {
                                 return;
                             }
                             match result {
                                 Ok(()) => {
-                                    this.status = "Attachment saved.".into();
+                                    // Opening shows the file itself; only a plain
+                                    // save needs saying.
+                                    if !open {
+                                        crate::ui::toast("Attachment saved", window, cx);
+                                    }
                                     if open {
                                         cx.open_with_system(&destination);
                                     }

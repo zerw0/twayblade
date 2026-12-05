@@ -670,10 +670,11 @@ impl MatrixApp {
                     )
                     .child(separator())
                     .child(row("info-copy-link", IconName::Link, "Copy link").on_click(
-                        move |_, _, cx| {
+                        move |_, window, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(format!(
                                 "https://matrix.to/#/{link_room}"
-                            )))
+                            )));
+                            crate::ui::toast("Link copied", window, cx);
                         },
                     ))
                     .child(
@@ -741,8 +742,9 @@ impl MatrixApp {
                             .icon(IconName::Copy)
                             .accessibility_label("Copy room ID")
                             .tooltip("Copy Room ID")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()))
+                            .on_click(move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                                crate::ui::toast("Room ID copied", window, cx);
                             }),
                     ),
             )
@@ -1340,7 +1342,10 @@ impl MatrixApp {
                     .label("Copy Matrix ID")
                     .on_click({
                         let id = page.id.clone();
-                        move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id.clone()))
+                        move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                            crate::ui::toast("Matrix ID copied", window, cx);
+                        }
                     }),
             );
         if page.loading {
