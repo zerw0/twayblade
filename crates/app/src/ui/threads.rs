@@ -552,7 +552,7 @@ impl MatrixApp {
                     .border_color(cx.theme().border)
                     .child(
                         div()
-                            .pl(px(10.))
+                            .pl(px(12.))
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().muted_foreground)
@@ -642,10 +642,11 @@ impl MatrixApp {
                         // The main composer's box: the field, then a toolbar
                         // row with the send button at the same size.
                         v_flex()
-                            .rounded(px(9.))
+                            .rounded(px(12.))
                             .border_1()
                             .border_color(cx.theme().input)
                             .bg(crate::theme::palette(cx).field)
+                            .shadow_xs()
                             .when(!t.attachments.is_empty(), |field| {
                                 field.child(self.attachment_tray(true, cx))
                             })
@@ -747,26 +748,34 @@ impl MatrixApp {
                                                 this.choose_attachment(true, window, cx)
                                             })),
                                     )
-                                    .child(
-                                        Button::new("thread-send")
-                                            .primary()
-                                            .h(px(26.))
-                                            .w(px(30.))
-                                            .rounded(px(6.))
-                                            .icon(assets::IconName::Send)
-                                            .accessibility_label("Send thread reply")
-                                            .tooltip("Send Reply  ↩")
-                                            .disabled(
-                                                self.preview
-                                                    || !t.ready
-                                                    || (empty && t.attachments.drafts.is_empty())
-                                                    || t.attachments.pending > 0
-                                                    || t.sending,
-                                            )
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                    .child({
+                                        // As in the main composer: accent once
+                                        // there is something to send.
+                                        let send = Button::new("thread-send");
+                                        if empty && t.attachments.drafts.is_empty() {
+                                            send.ghost()
+                                        } else {
+                                            send.primary()
+                                        }
+                                        .h(px(28.))
+                                        .w(px(28.))
+                                        .rounded_full()
+                                        .icon(assets::IconName::Send)
+                                        .accessibility_label("Send thread reply")
+                                        .tooltip("Send Reply  ↩")
+                                        .disabled(
+                                            self.preview
+                                                || !t.ready
+                                                || (empty && t.attachments.drafts.is_empty())
+                                                || t.attachments.pending > 0
+                                                || t.sending,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
                                                 this.send_thread(window, cx)
-                                            })),
-                                    ),
+                                            }),
+                                        )
+                                    }),
                             ),
                     ),
             )

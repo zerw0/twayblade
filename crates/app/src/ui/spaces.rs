@@ -415,13 +415,13 @@ impl MatrixApp {
                     Ok(SpaceOutcome::Done) => {
                         if matches!(page.kind, ManageKind::Create) && page.subspace {
                             this.navigation.selected_space = page.parent.clone();
-                            this.status = "Subspace created.".into();
+                            crate::ui::toast("Subspace created", window, cx);
                         }
                         if matches!(page.kind, ManageKind::InviteMember(_)) {
-                            this.status = "Invitation sent.".into();
+                            crate::ui::toast("Invitation sent", window, cx);
                         }
                         if matches!(page.kind, ManageKind::LeaveRoom(_)) {
-                            this.status = "You left the room.".into();
+                            crate::ui::toast("You left the room", window, cx);
                         }
                         this.close_management_page(window, cx);
                     }

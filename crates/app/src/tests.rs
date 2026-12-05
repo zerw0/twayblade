@@ -1548,12 +1548,12 @@ fn composer_icons_have_balanced_targets_and_centres(cx: &mut TestAppContext) {
         window.input("Sample draft", cx);
         window.render_frame(cx);
         let attach = window.find("attach-file").bounds();
-        // The composer's toolbar row: square 26pt tool buttons, a wider send
-        // button of the same height, all on one centre line.
+        // The composer's toolbar row: square 26pt tool buttons and a round
+        // 28pt send button, all on one centre line.
         for id in ["attach-file", "emoji-open", "send", "open-settings"] {
             let bounds = window.find(id).bounds();
             if id == "send" {
-                assert_eq!(bounds.size.height, px(26.), "{id}");
+                assert_eq!(bounds.size, size(px(28.), px(28.)), "{id}");
             } else {
                 assert_eq!(bounds.size, size(px(26.), px(26.)), "{id}");
             }
@@ -5461,4 +5461,129 @@ fn tab_and_shift_tab_cycle_the_window_without_traps(cx: &mut TestAppContext) {
         }
     })
     .expect("window Tab order");
+}
+
+/// An available release shows a corner card without opening Settings; closing
+/// it hides that version only.
+#[gpui_kit::test]
+fn update_card_shows_until_closed_for_that_version(cx: &mut TestAppContext) {
+    use twayblade_platform::updates::{Available, Phase, Snapshot};
+    let (window, app) = preview_window(cx);
+    let release = |version: &str| Snapshot {
+        phase: Phase::Available,
+        available: Some(Available {
+            version: version.into(),
+            prerelease: false,
+            changelog: String::new(),
+            release_url: String::new(),
+            upgrade_command: None,
+            download: None,
+        }),
+        ..Default::default()
+    };
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("update-card").is_none(),
+            "no release, no card"
+        );
+        app.update(cx, |app, cx| {
+            app.snapshot.updater = release("9.0.0");
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("update-card").visible());
+        window.click("update-card-close", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("update-card").is_none(), "closed for 9.0.0");
+        app.update(cx, |app, cx| {
+            app.snapshot.updater = release("9.0.1");
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window.find("update-card").visible(),
+            "a newer release shows again"
+        );
+    })
+    .unwrap();
+}
+
+/// Tolerances of the composer and the floating message toolbar: the
+/// one-line composer is 40 pt tall with every button on the text line's
+/// centre; the toolbar's buttons match the composer's, and the bar shares a
+/// bubble's top edge 8 pt beside it, or sits centred on a text row's first
+/// line in Minimal.
+#[gpui_kit::test]
+fn composer_and_message_toolbar_hold_their_alignment(cx: &mut TestAppContext) {
+    use crate::preferences::ChatStyle;
+    use gpui_kit::SharedString;
+    let (window, app) = preview_window(cx);
+    let id = cx.update(|cx| {
+        let app = app.read(cx);
+        app.snapshot
+            .messages
+            .iter()
+            .find(|m| {
+                m.event_id.is_some()
+                    && m.kind == crate::backend::MessageKind::Text
+                    && m.sender != app.snapshot.user_id
+            })
+            .map(|m| m.id.clone())
+            .expect("someone else's text message")
+    });
+    let near = |a: Pixels, b: Pixels| (a - b).abs() < px(0.5);
+    for style in [ChatStyle::Bubbles, ChatStyle::Minimal] {
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.preferences.chat.style = style;
+                app.hovered_message = Some(id.clone());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let field = window.within("composer-panel").find("input-state").bounds();
+            assert!(near(
+                window.find("composer-box").bounds().size.height,
+                px(40.)
+            ));
+            // The text draws below its field's centre by `composer_text_raise`,
+            // so the buttons sit that far below the raised field's centre.
+            let raise = crate::ui::conversation::composer_text_raise(cx);
+            for button in ["composer-more", "attach-file", "emoji-open", "send"] {
+                let bounds = window.find(button).bounds();
+                assert!(
+                    near(bounds.center().y, field.center().y + raise),
+                    "{button} off the text line"
+                );
+            }
+            let line = window
+                .find(SharedString::from(format!("message-line-{id}")))
+                .bounds();
+            let bar = window
+                .find(SharedString::from(format!("message-toolbar-{id}")))
+                .bounds();
+            let react = window
+                .find(SharedString::from(format!("add-reaction-{id}")))
+                .bounds();
+            assert_eq!(react.size, size(px(26.), px(26.)), "{style:?}");
+            match style {
+                ChatStyle::Bubbles => {
+                    assert!(near(bar.top(), line.top()), "bar shares the bubble's top");
+                    assert!(
+                        near(bar.left(), line.right()),
+                        "bar starts at the bubble's edge"
+                    );
+                    assert!(near(react.left() - line.right(), px(8. + 1. + 2.)));
+                }
+                _ => {
+                    let first_line = px(13. * 1.42);
+                    assert!(
+                        near(bar.center().y, line.top() + first_line / 2.),
+                        "bar centred on the first line"
+                    );
+                }
+            }
+        })
+        .unwrap();
+    }
 }
