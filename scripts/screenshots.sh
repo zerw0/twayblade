@@ -4,6 +4,9 @@
 #
 #   bash macos/build.sh && bash scripts/screenshots.sh
 #
+# SCHEME=light (or dark, or any scheme name) fixes the appearance instead of
+# following the system's; the README shots use light.
+#
 # Needs Screen Recording permission for the terminal (System Settings ›
 # Privacy & Security) and the Command Line Tools' swiftc. Leave the pointer
 # alone while it runs; it is parked in a corner before each capture.
@@ -47,7 +50,7 @@ shot() {
     local name=$1 front=""
     shift
     [[ ${1:-} == --front ]] && { front=front; shift; }
-    "$app" --preview-showcase "$@" >/dev/null 2>&1 &
+    "$app" --preview-showcase ${SCHEME:+--preview-scheme "$SCHEME"} "$@" >/dev/null 2>&1 &
     local pid=$! id=0
     for _ in $(seq 1 40); do
         id=$("$work/winid" "$pid")
