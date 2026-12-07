@@ -1898,14 +1898,23 @@ impl MatrixApp {
         self.job(
             window,
             cx,
-            move |backend| backend.update_profile(account, update),
+            // Read the avatar back too: the sidebar, titlebar and this page
+            // show `own_avatar`, which is otherwise only read at sign-in.
+            move |backend| {
+                backend
+                    .update_profile(account, update)
+                    .map(|profile| (profile, backend.own_avatar_url()))
+            },
             move |this, result, window, cx| {
                 this.account_edit_busy = false;
                 if this.snapshot.account_instance != account {
                     return;
                 }
                 match result {
-                    Ok(profile) => {
+                    Ok((profile, avatar)) => {
+                        this.own_avatar = avatar;
+                        this.own_name =
+                            Some(profile.display_name.clone()).filter(|name| !name.is_empty());
                         this.account_name = Some(cx.new(|cx| {
                             InputState::new(window, cx).default_value(profile.display_name)
                         }));
