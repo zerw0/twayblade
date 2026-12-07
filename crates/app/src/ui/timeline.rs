@@ -823,20 +823,8 @@ impl MatrixApp {
         let active = show_actions
             || self.hovered_message.as_deref() == Some(message.id.as_str())
             || self.hovered_toolbar.as_deref() == Some(message.id.as_str());
-        let hover_id = message.id.clone();
         let mut line = h_flex()
             .id(SharedString::from(format!("message-line-{}", message.id)))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    if this.hovered_message.as_deref() != Some(hover_id.as_str()) {
-                        this.hovered_message = Some(hover_id.clone());
-                        cx.notify();
-                    }
-                } else if this.hovered_message.as_deref() == Some(hover_id.as_str()) {
-                    this.hovered_message = None;
-                    cx.notify();
-                }
-            }))
             .group("message")
             .relative()
             .max_w_full()
@@ -1169,7 +1157,7 @@ impl MatrixApp {
         }
         // Two-finger swipe right replies (swipe_reply.rs), where Reply is offered.
         let swipeable = !in_thread && message.event_id.is_some();
-        let swipe_id = message.id.clone();
+        let hover_id = message.id.clone();
         div()
             .id(SharedString::from(format!(
                 "message-context-{}",
@@ -1196,15 +1184,28 @@ impl MatrixApp {
                     )
                 },
             )
-            .when(swipeable, |view| {
-                view.on_hover(cx.listener(move |this, hovered: &bool, _, _| {
-                    if *hovered {
-                        this.swipe.hovered = Some(swipe_id.clone());
-                    } else if this.swipe.hovered.as_ref() == Some(&swipe_id) {
+            // The whole row, not just the text, keeps the actions open: in the
+            // full-width styles the bar sits at the row's far end, and the
+            // pointer crosses empty row on the way to it.
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    if swipeable {
+                        this.swipe.hovered = Some(hover_id.clone());
+                    }
+                    if this.hovered_message.as_deref() != Some(hover_id.as_str()) {
+                        this.hovered_message = Some(hover_id.clone());
+                        cx.notify();
+                    }
+                } else {
+                    if this.swipe.hovered.as_ref() == Some(&hover_id) {
                         this.swipe.hovered = None;
                     }
-                }))
-            })
+                    if this.hovered_message.as_deref() == Some(hover_id.as_str()) {
+                        this.hovered_message = None;
+                        cx.notify();
+                    }
+                }
+            }))
             .child(if swipeable {
                 self.swipe_row(&message.id, row, cx)
             } else {
