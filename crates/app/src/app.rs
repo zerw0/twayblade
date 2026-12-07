@@ -334,6 +334,9 @@ pub(super) struct MatrixApp {
     pub notification_thread: Option<(String, String)>,
     pub account_name: Option<Entity<InputState>>,
     pub account_edit_busy: bool,
+    /// A picture being framed for the account avatar, and whether one is opening.
+    pub(crate) avatar_crop: Option<crate::ui::avatar_crop::AvatarCropEditor>,
+    pub(crate) avatar_crop_loading: bool,
     /// The message under the pointer; only it renders its action buttons.
     pub hovered_message: Option<String>,
     /// The message whose floating action bar is under the pointer, which
@@ -820,6 +823,8 @@ impl MatrixApp {
             notification_thread: None,
             notification_keyword: cx.new(|cx| InputState::new(window, cx).placeholder("Keyword")),
             account_edit_busy: false,
+            avatar_crop: None,
+            avatar_crop_loading: false,
             hovered_message: None,
             hovered_toolbar: None,
             preview_room_loading: false,
@@ -1197,6 +1202,8 @@ impl MatrixApp {
             }
             self.account_name = None;
             self.account_edit_busy = false;
+            self.close_avatar_crop(window, cx);
+            self.avatar_crop_loading = false;
             self.notification_busy = false;
             self.notification_keyword
                 .update(cx, |input, cx| input.set_value("", window, cx));

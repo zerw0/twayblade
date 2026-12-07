@@ -213,6 +213,7 @@ fn main() {
                         view.adding_account = true;
                         view.options = Some(backend::LoginOptions { homeserver: "matrix.example.org".into(), password: true, browser: true, sso: false, providers: Vec::new() });
                     }
+                    if let Some(path) = args.iter().position(|arg| arg == "--preview-avatar-crop").and_then(|ix| args.get(ix + 1)) { view.preview_avatar_crop(path.into(), window, cx); }
                     if args.iter().any(|arg| arg == "--preview-sign-out") { view.open_management(ui::spaces::ManageKind::SignOut, window, cx); }
                     if args.iter().any(|arg| arg == "--preview-subspaces") {
                         let root = &mut view.snapshot.spaces[0];

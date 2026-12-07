@@ -1883,7 +1883,12 @@ impl MatrixApp {
             )
             .into_any_element()
     }
-    fn edit_account(&mut self, update: ProfileUpdate, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn edit_account(
+        &mut self,
+        update: ProfileUpdate,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.preview || self.account_edit_busy || self.backend.is_none() {
             return;
         }
@@ -1893,14 +1898,23 @@ impl MatrixApp {
         self.job(
             window,
             cx,
-            move |backend| backend.update_profile(account, update),
+            // Read the avatar back too: the sidebar, titlebar and this page
+            // show `own_avatar`, which is otherwise only read at sign-in.
+            move |backend| {
+                backend
+                    .update_profile(account, update)
+                    .map(|profile| (profile, backend.own_avatar_url()))
+            },
             move |this, result, window, cx| {
                 this.account_edit_busy = false;
                 if this.snapshot.account_instance != account {
                     return;
                 }
                 match result {
-                    Ok(profile) => {
+                    Ok((profile, avatar)) => {
+                        this.own_avatar = avatar;
+                        this.own_name =
+                            Some(profile.display_name.clone()).filter(|name| !name.is_empty());
                         this.account_name = Some(cx.new(|cx| {
                             InputState::new(window, cx).default_value(profile.display_name)
                         }));
@@ -1912,27 +1926,6 @@ impl MatrixApp {
             },
         );
         cx.notify();
-    }
-    fn choose_avatar(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let account = self.snapshot.account_instance;
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose account avatar".into()),
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            if let Ok(Ok(Some(paths))) = paths.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = view.update_in(cx, |this, window, cx| {
-                    if this.snapshot.account_instance == account {
-                        this.edit_account(ProfileUpdate::Avatar(path), window, cx);
-                    }
-                });
-            }
-        })
-        .detach();
     }
     fn account_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.account_name.is_none() {
@@ -1988,28 +1981,64 @@ impl MatrixApp {
                     })),
             )
             .child(div().child("Avatar"))
-            .child(
-                Button::new("change-account-avatar")
-                    .icon(gpui_kit::assets::IconName::Image)
-                    .label("Choose avatar…")
-                    .disabled(disabled)
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_avatar(window, cx))),
-            )
-            .child(
-                Button::new("remove-account-avatar")
-                    .icon(gpui_kit::assets::IconName::Trash)
-                    .label("Remove avatar")
-                    .disabled(disabled)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.edit_account(ProfileUpdate::RemoveAvatar, window, cx)
-                    })),
-            )
+            .child(self.account_avatar(disabled, cx))
             .child(
                 Button::new("account-sign-out")
                     .icon(gpui_kit::assets::IconName::LogOut)
                     .label("Sign Out")
                     .disabled(disabled)
                     .on_click(cx.listener(|this, _, window, cx| this.logout(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// The current avatar with its actions, or the crop editor for a new one.
+    fn account_avatar(&self, disabled: bool, cx: &mut Context<Self>) -> AnyElement {
+        if self.avatar_crop.is_some() {
+            return self.avatar_crop_view(disabled, cx);
+        }
+        let id = self.snapshot.user_id.clone();
+        let name = self.own_name.clone().unwrap_or_else(|| id.clone());
+        let current = self.avatar_image(self.own_avatar.as_deref(), &id, &name, 64., 32., cx);
+        h_flex()
+            .gap(px(16.))
+            .child(
+                div()
+                    .id("account-avatar-current")
+                    .role(Role::Image)
+                    .aria_label(if self.own_avatar.is_some() {
+                        "Current avatar"
+                    } else {
+                        "No avatar set"
+                    })
+                    .child(current),
+            )
+            .child(
+                v_flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("change-account-avatar")
+                            .icon(gpui_kit::assets::IconName::Image)
+                            .label(if self.avatar_crop_loading {
+                                "Opening picture…"
+                            } else {
+                                "Choose avatar…"
+                            })
+                            .disabled(disabled || self.avatar_crop_loading)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.choose_avatar(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("remove-account-avatar")
+                            .icon(gpui_kit::assets::IconName::Trash)
+                            .label("Remove avatar")
+                            .disabled(disabled || self.own_avatar.is_none())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.edit_account(ProfileUpdate::RemoveAvatar, window, cx)
+                            })),
+                    ),
             )
             .into_any_element()
     }
