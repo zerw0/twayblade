@@ -168,7 +168,10 @@ async fn encrypted_delivery_profile_and_same_device_store_restore() {
     );
     checked(
         alice
-            .update_profile(crate::profile::ProfileUpdate::Avatar(avatar_path))
+            .update_profile(crate::profile::ProfileUpdate::Avatar {
+                path: avatar_path,
+                crop: None,
+            })
             .await,
         "edit account avatar through core",
     );
