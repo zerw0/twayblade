@@ -5721,3 +5721,65 @@ fn membership_runs_fold_and_unfold(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// In Minimal the message toolbar sits at the row's far end, away from a
+/// short message's text. Moving the pointer from the text across the empty
+/// row to the bar keeps it open, so its buttons can be reached.
+#[gpui_kit::test]
+fn message_toolbar_stays_open_on_the_way_to_it(cx: &mut TestAppContext) {
+    use crate::preferences::ChatStyle;
+    use gpui_kit::SharedString;
+    use gpui_kit::point;
+    let (window, app) = preview_window(cx);
+    let id = cx.update(|cx| {
+        let app = app.read(cx);
+        app.snapshot
+            .messages
+            .iter()
+            .filter(|m| {
+                m.event_id.is_some()
+                    && m.kind == crate::backend::MessageKind::Text
+                    && m.sender != app.snapshot.user_id
+            })
+            .min_by_key(|m| m.body.len())
+            .map(|m| m.id.clone())
+            .expect("someone else's text message")
+    });
+    let style = ChatStyle::Minimal;
+    {
+        cx.update_window(window, |_, window, cx| {
+            // Start with the pointer off every message.
+            window.simulate_mouse_move(point(px(1.), px(1.)), cx);
+            app.update(cx, |app, cx| {
+                app.preferences.chat.style = style;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let line = window
+                .find(SharedString::from(format!("message-line-{id}")))
+                .bounds();
+            window.simulate_mouse_move(line.center(), cx);
+            window.render_frame(cx);
+            let bar = window
+                .find(SharedString::from(format!("message-toolbar-{id}")))
+                .bounds();
+            assert!(
+                bar.left() > line.right() + px(40.),
+                "{style:?}: the bar is away from the text"
+            );
+            // Walk right along the bar's row, from the text's end to the bar.
+            let y = bar.center().y;
+            let mut x = line.right();
+            while x < bar.center().x {
+                window.simulate_mouse_move(point(x, y), cx);
+                window.render_frame(cx);
+                let open = app.read(cx).hovered_message.as_deref() == Some(id.as_str())
+                    || app.read(cx).hovered_toolbar.as_deref() == Some(id.as_str());
+                assert!(open, "{style:?}: toolbar closed at x = {x:?}");
+                x += px(12.);
+            }
+            window.find(SharedString::from(format!("add-reaction-{id}")));
+        })
+        .expect("hover walk");
+    }
+}
