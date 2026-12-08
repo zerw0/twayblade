@@ -77,6 +77,18 @@ impl Pasteboard {
                         paths.push(PathBuf::from(path));
                     }
                 }
+                // Twayblade patch: a screenshot copied from the macOS floating
+                // thumbnail lists a temporary file that is deleted once the
+                // thumbnail goes away, while the image itself stays on the
+                // pasteboard. When none of the listed files exist any more,
+                // offer the image instead of paths that can't be read.
+                if !paths.is_empty() && !paths.iter().any(|path: &PathBuf| path.exists()) {
+                    for format in ImageFormat::iter() {
+                        if let Some(item) = self.read_image(format) {
+                            return Some(item);
+                        }
+                    }
+                }
                 if !paths.is_empty() {
                     let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths))];
 

@@ -28,7 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 tracing = "0.1"
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "bmp"] }
 
 [dev-dependencies]
 matrix-sdk.workspace = true
