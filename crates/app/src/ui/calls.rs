@@ -24,8 +24,12 @@ pub(crate) enum CallShortcut {
 
 /// Height kept free under the tiles in full screen for the floating controls.
 const CONTROLS_ROOM: f32 = 84.;
+/// The status and controls row under the tiles.
+const BAR_HEIGHT: f32 = 52.;
 /// More than this many people share one "+N" tile.
 const MAX_TILES: usize = 8;
+/// Every call tile's corner radius.
+const TILE_RADIUS: f32 = 10.;
 
 /// One video track's latest frame.
 /// Cameras fill their tile; shared screens fit inside it uncropped.
@@ -34,6 +38,8 @@ pub(crate) struct VideoTile {
     image: Option<(i64, Arc<RenderImage>)>,
     /// Fit inside the tile (screens) instead of filling it (cameras).
     contain: bool,
+    /// The tile's width over height, set by whoever lays the tile out.
+    pub(crate) aspect: std::rc::Rc<std::cell::Cell<Option<f32>>>,
 }
 impl VideoTile {
     pub(crate) fn new(frame: LatestFrame, contain: bool, cx: &mut Context<Self>) -> Self {
@@ -47,12 +53,27 @@ impl VideoTile {
             frame,
             image: None,
             contain,
+            aspect: Default::default(),
         }
+    }
+}
+/// How a camera picture sits in its tile. GPUI clips children to a plain
+/// rectangle, so a picture overflowing the tile (`Cover`) would show square
+/// corners past the rounded edge. A picture of the tile's shape (16:9 tiles,
+/// 16:9 cameras) is stretched the imperceptible rest of the way to fill it
+/// exactly; any other shape (a portrait phone) is letterboxed. Either way the
+/// picture is drawn with the tile's rounded corners, with no per-frame copy.
+pub(crate) fn camera_fit(frame_w: u32, frame_h: u32, tile_aspect: Option<f32>) -> ObjectFit {
+    let frame = frame_w as f32 / frame_h.max(1) as f32;
+    match tile_aspect {
+        Some(tile) if tile > 0. && (frame / tile - 1.).abs() <= 0.03 => ObjectFit::Fill,
+        _ => ObjectFit::Contain,
     }
 }
 impl Render for VideoTile {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        if let Some(frame) = self.frame.latest()
+        let latest = self.frame.latest();
+        if let Some(frame) = &latest
             && self
                 .image
                 .as_ref()
@@ -66,6 +87,13 @@ impl Render for VideoTile {
                 let _ = window.drop_image(old);
             }
         }
+        let fit = if self.contain {
+            ObjectFit::Contain
+        } else {
+            latest.as_ref().map_or(ObjectFit::Contain, |frame| {
+                camera_fit(frame.width, frame.height, self.aspect.get())
+            })
+        };
         // Look for the next frame on every display refresh while shown.
         window.request_animation_frame();
         // Pinned to the tile's edges: a size_full image under an auto-height
@@ -80,11 +108,8 @@ impl Render for VideoTile {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .object_fit(if self.contain {
-                        ObjectFit::Contain
-                    } else {
-                        ObjectFit::Cover
-                    })
+                    .rounded(px(TILE_RADIUS))
+                    .object_fit(fit)
             }))
     }
 }
@@ -716,8 +741,13 @@ impl MatrixApp {
             .and_then(|track| self.call_tiles.get(&track.id))
             .filter(|_| participant.video != Some(false))
             .cloned();
+        if let Some(view) = &video {
+            view.read(cx).aspect.set(Some(width / height.max(1.)));
+        }
         let muted = participant.muted == Some(true);
         let speaking = participant.speaking == Some(true) && !muted;
+        let voice = theme::palette(cx).online;
+        let has_video = video.is_some();
         let avatar = self
             .snapshot
             .members
@@ -848,24 +878,50 @@ impl MatrixApp {
             } else {
                 cx.theme().secondary
             })
-            .border_2()
-            .border_color(if speaking {
-                cx.theme().primary
-            } else {
-                gpui_kit::transparent_black()
-            })
             .map(|tile| match video {
                 Some(view) => tile.child(view),
-                None => tile.child(v_flex().size_full().items_center().justify_center().child(
-                    self.avatar_image(
-                        avatar.as_deref(),
-                        &participant.user_id,
-                        &name,
-                        (height * 0.42).min(56.),
-                        (height * 0.21).min(28.),
-                        cx,
-                    ),
-                )),
+                None => tile.child(
+                    v_flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        // In a small tile the name label would cover the
+                        // avatar; centre it in the space above the label.
+                        .when(height < layout::SMALL_TILE, |area| {
+                            area.pb(px(layout::LABEL_ROOM))
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .child(self.avatar_image(
+                                    avatar.as_deref(),
+                                    &participant.user_id,
+                                    &name,
+                                    layout::tile_avatar(width, height),
+                                    layout::tile_avatar(width, height) / 2.,
+                                    cx,
+                                ))
+                                // Without video, the avatar glows as well.
+                                .child(motion::fade_toggle(
+                                    div()
+                                        .absolute()
+                                        .top(px(-4.))
+                                        .left(px(-4.))
+                                        .right(px(-4.))
+                                        .bottom(px(-4.))
+                                        .rounded_full()
+                                        .border_2()
+                                        .border_color(voice)
+                                        .shadow(vec![aura(voice, 14., 0.55, false)]),
+                                    SharedString::from(format!(
+                                        "call-avatar-aura-{}-{speaking}",
+                                        participant.id
+                                    )),
+                                    speaking,
+                                    self.snapshot.reduce_motion,
+                                )),
+                        ),
+                ),
             })
             .when(participant.media_blocked, |tile| {
                 tile.child(
@@ -880,6 +936,23 @@ impl MatrixApp {
                         .child("Not encrypted, so not shown"),
                 )
             })
+            // Voice activity: a green ring with a soft glow inside the tile,
+            // fading in and out as they talk.
+            .child(motion::fade_toggle(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(10.))
+                    .border_2()
+                    .border_color(voice)
+                    // Without video the avatar carries the glow.
+                    .when(has_video, |ring| {
+                        ring.shadow(vec![aura(voice, 18., 0.35, true)])
+                    }),
+                SharedString::from(format!("call-aura-{}-{speaking}", participant.id)),
+                speaking,
+                self.snapshot.reduce_motion,
+            ))
             .child(label)
             .when(!ended_call, |tile| tile.child(tile_buttons))
             .into_any_element()
@@ -1224,8 +1297,8 @@ impl MatrixApp {
                 avatar.as_deref(),
                 &seed,
                 &name,
-                (height * 0.42).min(56.),
-                (height * 0.21).min(28.),
+                layout::tile_avatar(width, height),
+                layout::tile_avatar(width, height) / 2.,
                 cx,
             )))
             .child(
@@ -1258,25 +1331,39 @@ impl MatrixApp {
             }
         }
         let full = !ended && self.call_fills_window();
-        // Layout is in design points, so divide the window by the UI scale.
-        let scale = f32::from(self.preferences.appearance.scale.clamp(85, 150)) / 100.;
+        // Layout is in design points, so divide window pixels by the UI scale
+        // (the Settings size and the base scale both apply to every `px`).
+        let scale = theme::ui_scale();
         let view = self.call_stage_size.get();
         let (view_w, view_h) = (
             f32::from(view.width) / scale,
             f32::from(view.height) / scale,
         );
-        let avail_w = if full {
-            (view_w - 32.).max(320.)
+        // Inline, the call sits above the chat at a height you can drag.
+        let stage_h = layout::clamp_stage_height(
+            self.preferences
+                .calls
+                .stage_height
+                .map(f32::from)
+                .unwrap_or_else(|| layout::default_stage_height(view_h)),
+            view_h,
+        );
+        // The tile area as laid out last frame; before the first layout, an
+        // estimate from the window.
+        let measured = self.call_area_size.get();
+        let (area_w, area_h) = if measured.width > px(0.) && measured.height > px(0.) {
+            (
+                f32::from(measured.width) / scale,
+                f32::from(measured.height) / scale,
+            )
+        } else if full {
+            (view_w, view_h - CONTROLS_ROOM)
         } else {
             // Rail, room list and gutters sit beside the conversation.
-            (view_w - 360.).max(360.)
+            ((view_w - 360.).max(360.), stage_h - BAR_HEIGHT)
         };
-        let stage_h = if full {
-            // Leave room under the tiles for the floating controls.
-            (view_h - 32. - CONTROLS_ROOM).max(300.)
-        } else {
-            (view_h * 0.56).max(320.)
-        };
+        // Tiles keep a margin inside the area.
+        let (fit_w, fit_h) = ((area_w - 24.).max(120.), (area_h - 20.).max(80.));
         // You first, then everyone else in membership order; with follow on,
         // the speaker leads the others.
         let following = self.preferences.calls.follow_speaker;
@@ -1287,11 +1374,6 @@ impl MatrixApp {
                 !(following && self.call_follow.picked() == Some(p.id.as_str())),
             )
         });
-        let cameras = call
-            .video_tracks
-            .iter()
-            .filter(|t| t.source == VideoSource::Camera && self.call_tiles.contains_key(&t.id))
-            .count();
         let screen_track = if ended { None } else { self.shown_screen(call) };
         let find = |user: &str, device: &str| {
             people
@@ -1322,30 +1404,95 @@ impl MatrixApp {
         } else {
             Main::Grid
         };
-        let expanded = !ended && (full || cameras >= 2 || screen_track.is_some());
         let ringing_direct =
             matches!(call.phase, CallPhase::Ringing { .. }) && call.kind == CallKind::Direct;
         let reconnecting_dim = call.phase == CallPhase::Reconnecting;
-        let strip_size = if expanded { (148., 92.) } else { (112., 70.) };
-        let strip = |cx: &mut Context<Self>, skip: Option<&Participant>| {
-            h_flex()
-                .flex_wrap()
+        let own_screen = call
+            .video_tracks
+            .iter()
+            .any(|t| t.local && t.source == VideoSource::Screen) as usize;
+        // Everyone else beside or under the spotlight; the rail scrolls once
+        // it holds more than fits.
+        let strip = |cx: &mut Context<Self>,
+                     skip: Option<&Participant>,
+                     spot: layout::Spotlight| {
+            let shown: Vec<&Participant> = people
+                .iter()
+                .copied()
+                .filter(|p| {
+                    skip.is_none_or(|s| (&p.user_id, &p.device_id) != (&s.user_id, &s.device_id))
+                })
+                .collect();
+            let size = spot.strip;
+            let count = (shown.len() + own_screen) as f32;
+            let tiles = shown
+                .into_iter()
+                .map(|p| self.call_tile(p, call, size, cx))
+                .collect::<Vec<_>>();
+            let own = self.own_screen_tile(call, size, cx);
+            match spot.rail {
+                layout::Rail::Side => {
+                    let fits = count * (size.1 + layout::GAP) - layout::GAP <= fit_h;
+                    div()
+                        .id("call-strip")
+                        .flex_none()
+                        .w(px(size.0))
+                        .h_full()
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex()
+                                .gap(px(layout::GAP))
+                                .when(fits, |col| col.h_full().justify_center())
+                                .children(tiles)
+                                .children(own),
+                        )
+                        .into_any_element()
+                }
+                layout::Rail::Bottom => {
+                    let fits = count * (size.0 + layout::GAP) - layout::GAP <= fit_w;
+                    div()
+                        .id("call-strip")
+                        .flex_none()
+                        .w_full()
+                        .overflow_x_scroll()
+                        .child(
+                            h_flex()
+                                .gap(px(layout::GAP))
+                                .when(fits, |row| row.w_full().justify_center())
+                                .when(!fits, |row| row.flex_none())
+                                .children(tiles)
+                                .children(own),
+                        )
+                        .into_any_element()
+                }
+            }
+        };
+        // The spotlight with its rail beside or under it.
+        let arrange = |main: AnyElement, rail: Option<AnyElement>, spot: layout::Spotlight| {
+            let main = div()
+                .flex()
+                .items_center()
                 .justify_center()
-                .gap(px(8.))
-                .children(
-                    people
-                        .iter()
-                        .filter(|p| {
-                            skip.is_none_or(|s| {
-                                (&p.user_id, &p.device_id) != (&s.user_id, &s.device_id)
-                            })
-                        })
-                        .take(MAX_TILES)
-                        .map(|p| self.call_tile(p, call, strip_size, cx))
-                        .collect::<Vec<_>>(),
-                )
-                .children(self.own_screen_tile(call, strip_size, cx))
-                .into_any_element()
+                .w(px(spot.main_area.0))
+                .h(px(spot.main_area.1))
+                .child(main);
+            match spot.rail {
+                layout::Rail::Side => h_flex()
+                    .size_full()
+                    .justify_center()
+                    .gap(px(layout::GAP))
+                    .child(main)
+                    .children(rail),
+                layout::Rail::Bottom => v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(layout::GAP))
+                    .child(main)
+                    .children(rail),
+            }
+            .when(reconnecting_dim, |stage| stage.opacity(0.5))
+            .into_any_element()
         };
         // Announced to screen readers through the status line.
         let mode = match &main {
@@ -1361,50 +1508,72 @@ impl MatrixApp {
             Main::Grid if following && !ended => Some("Following the speaker".to_owned()),
             Main::Grid => None,
         };
+        let others_than = |focus: Option<&Participant>| {
+            people
+                .iter()
+                .filter(|p| {
+                    focus.is_none_or(|s| (&p.user_id, &p.device_id) != (&s.user_id, &s.device_id))
+                })
+                .count()
+                + own_screen
+        };
         let tiles: Option<AnyElement> = match &main {
             _ if ended || people.is_empty() => None,
             Main::Person(focus, _) => {
-                let strip_h = if people.len() > 1 {
-                    strip_size.1 + 8.
-                } else {
-                    0.
-                };
-                let mut height = if expanded {
-                    (stage_h - strip_h - 20.).max(160.)
-                } else {
-                    300.
-                };
-                let mut width = height * 1.6;
-                if width > avail_w {
-                    width = avail_w;
-                    height = width / 1.6;
-                }
-                Some(
-                    v_flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .px(px(16.))
-                        .pt(px(12.))
-                        .when(reconnecting_dim, |col| col.opacity(0.5))
-                        .child(self.call_tile(focus, call, (width, height), cx))
-                        .child(strip(cx, Some(focus)))
-                        .into_any_element(),
-                )
+                let spot = layout::spotlight(others_than(Some(focus)), fit_w, fit_h);
+                let rail = (spot.strip.1 > 0.).then(|| strip(cx, Some(focus), spot));
+                Some(arrange(
+                    self.call_tile(focus, call, spot.main, cx),
+                    rail,
+                    spot,
+                ))
             }
             Main::Screen(track, focused) => {
-                let strip_h = if *focused { 0. } else { strip_size.1 + 8. };
-                let height = (stage_h - strip_h - 20.).max(200.);
-                self.screen_presentation(call, track, height, *focused, cx)
+                let others = if *focused { 0 } else { others_than(None) };
+                let spot = layout::spotlight(others, fit_w, fit_h);
+                self.screen_presentation(call, track, spot.main_area.1, *focused, cx)
                     .map(|screen| {
-                        v_flex()
-                            .gap(px(8.))
-                            .px(px(16.))
-                            .pt(px(12.))
-                            .when(reconnecting_dim, |col| col.opacity(0.5))
-                            .child(screen)
-                            .when(!*focused, |col| col.child(strip(cx, None)))
-                            .into_any_element()
+                        let rail = (spot.strip.1 > 0.).then(|| strip(cx, None, spot));
+                        arrange(screen, rail, spot)
                     })
+            }
+            // One other person: they fill the stage and you sit in a corner.
+            Main::Grid
+                if people.len() == 2
+                    && own_screen == 0
+                    && !ringing_direct
+                    && people.iter().any(|p| self.is_local(p)) =>
+            {
+                let (you, them): (Vec<&Participant>, Vec<&Participant>) =
+                    people.iter().copied().partition(|p| self.is_local(p));
+                let size = layout::fit_grid(1, fit_w, fit_h);
+                let pip = layout::picture_in_picture(size.0, size.1);
+                Some(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(reconnecting_dim, |stage| stage.opacity(0.5))
+                        .child(
+                            div()
+                                .relative()
+                                .w(px(size.0))
+                                .h(px(size.1))
+                                .child(self.call_tile(them[0], call, size, cx))
+                                .child(
+                                    div()
+                                        .id("call-picture-in-picture")
+                                        .absolute()
+                                        .right(px(12.))
+                                        .bottom(px(12.))
+                                        .rounded(px(10.))
+                                        .shadow_lg()
+                                        .child(self.call_tile(you[0], call, pip, cx)),
+                                ),
+                        )
+                        .into_any_element(),
+                )
             }
             Main::Grid => {
                 let overflow = people.len().saturating_sub(MAX_TILES);
@@ -1413,70 +1582,80 @@ impl MatrixApp {
                 } else {
                     people.len()
                 };
-                let own_screen = call
-                    .video_tracks
-                    .iter()
-                    .any(|t| t.local && t.source == VideoSource::Screen)
-                    as usize;
                 let count = shown + own_screen + ringing_direct as usize + (overflow > 0) as usize;
-                let size = if expanded {
-                    layout::fit_grid(count, avail_w - 32., stage_h - 24.)
-                } else {
-                    match (people.len(), cameras > 0) {
-                        (_, false) => (132., 96.),
-                        (0..=2, true) => (260., 162.),
-                        (3..=4, true) => (200., 125.),
-                        _ => (156., 98.),
-                    }
-                };
-                let row = h_flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .gap(px(8.))
-                    .px(px(16.))
-                    .pt(px(12.))
-                    .when(reconnecting_dim, |row| row.opacity(0.5))
-                    .children(
-                        people
-                            .iter()
-                            .take(shown)
-                            .map(|p| self.call_tile(p, call, size, cx))
-                            .collect::<Vec<_>>(),
-                    )
-                    .children(self.own_screen_tile(call, size, cx))
-                    .when(ringing_direct, |row| {
-                        row.child(self.callee_tile(call, size, cx))
-                    })
-                    .when(overflow > 0, |row| {
-                        row.child(
-                            v_flex()
-                                .id("call-tile-more")
-                                .role(Role::Group)
-                                .aria_label(format!("{} more people", overflow + 1))
-                                .flex_none()
-                                .w(px(size.0))
-                                .h(px(size.1))
-                                .rounded(px(10.))
-                                .bg(cx.theme().secondary)
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(muted_fg)
-                                .child(format!("+{}", overflow + 1)),
-                        )
-                    });
-                Some(if expanded {
-                    v_flex()
-                        .h(px(stage_h))
+                let size = layout::fit_grid(count, fit_w, fit_h);
+                Some(
+                    h_flex()
+                        .size_full()
+                        .flex_wrap()
                         .justify_center()
-                        .child(row)
-                        .into_any_element()
-                } else {
-                    row.into_any_element()
-                })
+                        .content_center()
+                        .items_center()
+                        .gap(px(layout::GAP))
+                        .when(reconnecting_dim, |row| row.opacity(0.5))
+                        .children(
+                            people
+                                .iter()
+                                .take(shown)
+                                .map(|p| self.call_tile(p, call, size, cx))
+                                .collect::<Vec<_>>(),
+                        )
+                        .children(self.own_screen_tile(call, size, cx))
+                        .when(ringing_direct, |row| {
+                            row.child(self.callee_tile(call, size, cx))
+                        })
+                        .when(overflow > 0, |row| {
+                            row.child(
+                                v_flex()
+                                    .id("call-tile-more")
+                                    .role(Role::Group)
+                                    .aria_label(format!("{} more people", overflow + 1))
+                                    .flex_none()
+                                    .w(px(size.0))
+                                    .h(px(size.1))
+                                    .rounded(px(10.))
+                                    .bg(cx.theme().secondary)
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted_fg)
+                                    .child(format!("+{}", overflow + 1)),
+                            )
+                        })
+                        .into_any_element(),
+                )
             }
         };
+        // The tiles fill this area; it measures itself so the next layout
+        // fits it exactly.
+        let area = tiles.map(|tiles| {
+            let cell = self.call_area_size.clone();
+            div()
+                .id("call-area")
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px(px(12.))
+                .py(px(10.))
+                .child(
+                    canvas(
+                        move |bounds, window, _| {
+                            if cell.get() != bounds.size {
+                                cell.set(bounds.size);
+                                window.refresh();
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+                .child(tiles)
+        });
         let notice = (!ended)
             .then(|| {
                 call.events
@@ -1522,6 +1701,7 @@ impl MatrixApp {
                         }
                         DeviceKind::Output => "Speaker access was turned off.".into(),
                     },
+                    CallEvent::ControlFailed(error) => call_error_text(*error).into(),
                 };
                 let serial = *serial;
                 h_flex()
@@ -1758,73 +1938,7 @@ impl MatrixApp {
                             })),
                     )
                 })
-                .when(
-                    call.participants
-                        .iter()
-                        .filter(|p| !self.is_local(p))
-                        .count()
-                        >= 2,
-                    |row| {
-                        row.child(
-                            Button::new("call-follow")
-                                .outline()
-                                .size(px(32.))
-                                .rounded(px(16.))
-                                .icon(Icon::new(IconName::AudioLines).size(px(15.)))
-                                .selected(following)
-                                .accessibility_label(if following {
-                                    "Stop following the speaker"
-                                } else {
-                                    "Follow the speaker"
-                                })
-                                .tooltip(if following {
-                                    "Stop Following the Speaker"
-                                } else {
-                                    "Follow the Speaker"
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let on = !this.preferences.calls.follow_speaker;
-                                    this.preferences.calls.follow_speaker = on;
-                                    if !on {
-                                        this.call_follow.reset();
-                                    }
-                                    this.save_preferences(window, cx);
-                                    cx.notify();
-                                })),
-                        )
-                    },
-                )
-                .child(self.call_devices_menu(call, cx))
-                .child(
-                    Button::new("call-full-screen")
-                        .outline()
-                        .size(px(32.))
-                        .rounded(px(16.))
-                        .icon(
-                            Icon::new(if full {
-                                IconName::Minimize
-                            } else {
-                                IconName::Maximize
-                            })
-                            .size(px(15.)),
-                        )
-                        .accessibility_label(if full {
-                            "Exit full screen"
-                        } else {
-                            "Full screen"
-                        })
-                        .tooltip(hint(
-                            if full {
-                                "Exit Full Screen"
-                            } else {
-                                "Full Screen"
-                            },
-                            Action::ToggleCallFullScreen,
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_call_full_screen(window, cx)
-                        })),
-                )
+                .child(self.call_settings_menu(call, full, cx))
                 .child(
                     Button::new("call-leave")
                         .danger()
@@ -1857,11 +1971,29 @@ impl MatrixApp {
                 )
         };
         let bar = h_flex()
-            .h(px(52.))
+            .flex_none()
+            .h(px(BAR_HEIGHT))
             .px(px(16.))
             .gap(px(12.))
             .child(status)
             .child(controls);
+        // Choosers and notices float over the top of the tiles, so they never
+        // push the tiles or the controls out of the stage.
+        let overlay = |picker: Option<AnyElement>, notice| {
+            v_flex()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .items_center()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(560.))
+                        .children(picker)
+                        .children(notice),
+                )
+        };
         if full {
             // The call fills the window; the bar floats and fades after a pause.
             let pinned = self.call_controls_pinned || self.call_menu.is_some();
@@ -1904,12 +2036,11 @@ impl MatrixApp {
                 .child(
                     v_flex()
                         .size_full()
-                        .justify_center()
+                        .pt(px(6.))
                         .pb(px(CONTROLS_ROOM))
-                        .children(tiles),
+                        .children(area),
                 )
-                .children(picker)
-                .children(notice)
+                .child(overlay(picker, notice))
                 .child(motion::fade_toggle(
                     floating,
                     SharedString::from(format!("call-controls-{visible}")),
@@ -1918,21 +2049,117 @@ impl MatrixApp {
                 ))
                 .into_any_element();
         }
+        let stage = match area {
+            // Tiles: a fixed, draggable height with the controls under them.
+            Some(area) => v_flex()
+                .h(px(stage_h))
+                .relative()
+                .child(area)
+                .child(overlay(picker, notice))
+                .child(bar)
+                .child(self.stage_divider(stage_h, view_h, cx)),
+            // Ended or still connecting: only the status and controls.
+            None => v_flex().children(picker).children(notice).child(bar),
+        };
         motion::rise(
-            v_flex()
+            stage
                 .id("call-stage")
                 .role(Role::Region)
                 .aria_label("Call")
                 .flex_none()
                 .border_b_1()
-                .border_color(cx.theme().border)
-                .children(tiles)
-                .children(picker)
-                .children(notice)
-                .child(bar),
+                .border_color(cx.theme().border),
             "call-stage-motion",
             self.snapshot.reduce_motion,
         )
+    }
+
+    /// The handle between the call and the chat. Drag it to give the call
+    /// more or less room; double-click to return to the default height.
+    fn stage_divider(&self, stage_h: f32, view_h: f32, cx: &mut Context<Self>) -> AnyElement {
+        let resize = self.call_resize.clone();
+        let dragging = resize.get().is_some();
+        let view = cx.entity().downgrade();
+        div()
+            .id("call-stage-divider")
+            .role(Role::Splitter)
+            .aria_label("Resize the call")
+            .test_support()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(-4.))
+            .h(px(8.))
+            .cursor(CursorStyle::ResizeUpDown)
+            .flex()
+            .items_center()
+            .group("call-stage-divider")
+            .child(
+                div()
+                    .w_full()
+                    .h(px(2.))
+                    .when(dragging, |line| line.bg(cx.theme().primary))
+                    .group_hover("call-stage-divider", |line| {
+                        line.bg(cx.theme().primary.opacity(0.6))
+                    }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        this.call_resize.set(None);
+                        this.preferences.calls.stage_height = None;
+                        this.save_preferences(window, cx);
+                    } else {
+                        this.call_resize
+                            .set(Some((f32::from(event.position.y), stage_h)));
+                    }
+                    cx.notify();
+                }),
+            )
+            // While dragging, follow the pointer anywhere in the window.
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        if resize.get().is_none() {
+                            return;
+                        }
+                        let moved = view.clone();
+                        let moving = resize.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            let Some((start_y, start_h)) = moving.get() else {
+                                return;
+                            };
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            let delta = (f32::from(event.position.y) - start_y) / theme::ui_scale();
+                            let height = layout::clamp_stage_height(start_h + delta, view_h);
+                            let _ = moved.update(cx, |this, cx| {
+                                this.preferences.calls.stage_height = Some(height as u16);
+                                cx.notify();
+                            });
+                        });
+                        let ended = view.clone();
+                        let ending = resize.clone();
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble || ending.get().is_none() {
+                                return;
+                            }
+                            ending.set(None);
+                            let _ = ended.update(cx, |this, cx| {
+                                this.save_preferences(window, cx);
+                                cx.notify();
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
+            .into_any_element()
     }
 
     /// Whether sharing needs our own chooser: the OS has no picker of its own
@@ -2219,19 +2446,75 @@ impl MatrixApp {
         }
     }
 
-    fn call_devices_menu(&self, call: &CallState, cx: &mut Context<Self>) -> AnyElement {
+    /// Turns "follow the speaker" on or off and saves the choice.
+    pub(crate) fn toggle_follow_speaker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.preferences.calls.follow_speaker;
+        self.preferences.calls.follow_speaker = on;
+        if !on {
+            self.call_follow.reset();
+        }
+        self.save_preferences(window, cx);
+        cx.notify();
+    }
+
+    /// The one menu for everything that isn't mute, camera, share or leave:
+    /// following the speaker, full screen and the devices.
+    fn call_settings_menu(
+        &self,
+        call: &CallState,
+        full: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         use gpui_kit::component::menu::DropdownMenu;
         let devices = call.devices.clone();
         let local = call.local.clone();
+        let following = self.preferences.calls.follow_speaker;
+        // Following only means something with two or more other people.
+        let can_follow = call
+            .participants
+            .iter()
+            .filter(|p| !self.is_local(p))
+            .count()
+            >= 2;
         let weak = cx.entity().downgrade();
-        Button::new("call-devices")
+        Button::new("call-settings")
             .outline()
             .size(px(32.))
             .rounded(px(16.))
-            .icon(Icon::new(IconName::Settings2).size(px(15.)))
-            .accessibility_label("Microphone, speaker and camera")
-            .tooltip("Devices")
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+            .icon(Icon::new(IconName::Settings).size(px(15.)))
+            .accessibility_label("Call settings")
+            .tooltip("Call Settings")
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, window, cx| {
+                if can_follow {
+                    let weak = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Follow the Speaker")
+                            .checked(following)
+                            .on_click(move |_, window, cx| {
+                                let _ = weak
+                                    .update(cx, |this, cx| this.toggle_follow_speaker(window, cx));
+                            }),
+                    );
+                }
+                {
+                    let weak = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(if full {
+                            "Exit Full Screen"
+                        } else {
+                            "Full Screen"
+                        })
+                        .icon(if full {
+                            IconName::Minimize
+                        } else {
+                            IconName::Maximize
+                        })
+                        .on_click(move |_, window, cx| {
+                            let _ = weak
+                                .update(cx, |this, cx| this.toggle_call_full_screen(window, cx));
+                        }),
+                    );
+                }
                 let sections: [(
                     &str,
                     &Vec<twayblade_core::calls::CallDevice>,
@@ -2257,37 +2540,51 @@ impl MatrixApp {
                         DeviceKind::Camera,
                     ),
                 ];
-                let mut first = true;
+                menu = menu.separator();
                 for (title, list, selected, kind) in sections {
                     if list.is_empty() {
                         continue;
                     }
-                    if !first {
-                        menu = menu.separator();
-                    }
-                    first = false;
-                    menu = menu.label(title);
-                    for device in list {
-                        let weak = weak.clone();
-                        let id = device.id.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(device.name.clone())
-                                .checked(selected.as_deref() == Some(&device.id))
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        let result = match kind {
-                                            DeviceKind::Input => this.select_input(id.clone()),
-                                            DeviceKind::Output => this.select_output(id.clone()),
-                                            DeviceKind::Camera => this.select_camera(id.clone()),
-                                        };
-                                        this.call_result(result, cx)
-                                    });
-                                }),
-                        );
-                    }
-                }
-                if first {
-                    menu = menu.label("No devices found");
+                    let list = list.clone();
+                    let selected = selected.clone();
+                    let weak = weak.clone();
+                    menu = menu.submenu_with_icon(
+                        Some(Icon::new(match kind {
+                            DeviceKind::Input => IconName::Mic,
+                            DeviceKind::Output => IconName::Volume2,
+                            DeviceKind::Camera => IconName::Video,
+                        })),
+                        title,
+                        window,
+                        cx,
+                        move |mut menu, _, _| {
+                            for device in &list {
+                                let weak = weak.clone();
+                                let id = device.id.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(device.name.clone())
+                                        .checked(selected.as_deref() == Some(&device.id))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                let result = match kind {
+                                                    DeviceKind::Input => {
+                                                        this.select_input(id.clone())
+                                                    }
+                                                    DeviceKind::Output => {
+                                                        this.select_output(id.clone())
+                                                    }
+                                                    DeviceKind::Camera => {
+                                                        this.select_camera(id.clone())
+                                                    }
+                                                };
+                                                this.call_result(result, cx)
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        },
+                    );
                 }
                 menu
             })
@@ -2652,6 +2949,10 @@ impl MatrixApp {
                 Some(false),
                 true,
             ));
+            // A one-to-one call: Alex only.
+            if flag == "--preview-call-direct" {
+                participants.pop();
+            }
             if group {
                 for (user, name) in [
                     ("@kai:preview.invalid", "Kai"),
@@ -2662,7 +2963,10 @@ impl MatrixApp {
             }
         }
         // Cameras on for the video and full-screen previews.
-        let cameras_on = matches!(flag, "--preview-call-video" | "--preview-call-fullscreen");
+        let cameras_on = matches!(
+            flag,
+            "--preview-call-video" | "--preview-call-fullscreen" | "--preview-call-direct"
+        );
         if cameras_on {
             for p in &mut participants {
                 p.video = Some(true);
@@ -2944,5 +3248,41 @@ fn reveal_on_hover(button: Button, group: Option<SharedString>) -> Button {
             .group_hover(group, |style| style.opacity(1.))
             .focus_visible(|style| style.opacity(1.)),
         None => button,
+    }
+}
+
+/// The glow around someone who is talking: `inset` keeps it inside a tile,
+/// where neighbouring tiles and scrolling rails can't clip it.
+fn aura(color: Hsla, blur: f32, strength: f32, inset: bool) -> BoxShadow {
+    BoxShadow {
+        color: color.opacity(strength),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(blur),
+        spread_radius: px(if inset { 1. } else { 2. }),
+        inset,
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::camera_fit;
+    use gpui_kit::ObjectFit;
+
+    #[test]
+    fn cameras_fill_tiles_of_their_shape_and_letterbox_otherwise() {
+        // 16:9 camera, 16:9 tile: fills exactly, rounded, nothing copied.
+        assert!(matches!(
+            camera_fit(1280, 720, Some(16. / 9.)),
+            ObjectFit::Fill
+        ));
+        // Within a few percent (640x360 into a 1.75 tile) still fills.
+        assert!(matches!(camera_fit(640, 360, Some(1.75)), ObjectFit::Fill));
+        // A portrait phone in a wide tile is letterboxed, not stretched.
+        assert!(matches!(
+            camera_fit(720, 1280, Some(16. / 9.)),
+            ObjectFit::Contain
+        ));
+        // Before the tile has been laid out.
+        assert!(matches!(camera_fit(1280, 720, None), ObjectFit::Contain));
     }
 }

@@ -38,3 +38,15 @@ focus, although each node's `AXFocused` was right (#166).
 
 Remove the patch when upstream GPUI attaches the adapter to its view
 (https://github.com/zed-industries/zed/issues/66691).
+
+# GPUI macOS stale pasted screenshot patch
+
+Second change in the same crate, in `src/pasteboard.rs` `read` (marked
+"Twayblade patch"): when the pasteboard lists file paths and none of them
+exist, the image data on the pasteboard is returned instead. A screenshot
+copied from the macOS floating thumbnail lists a temporary file that macOS
+deletes when the thumbnail goes away, so pasting it later failed with "This
+file could not be read" although the image was still on the pasteboard.
+Paths that exist are returned exactly as before.
+
+Remove the patch when upstream GPUI falls back to image data for stale paths.

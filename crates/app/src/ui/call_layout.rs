@@ -1,6 +1,6 @@
-//! Call view logic with no GPUI in it: who the "follow the speaker" mode
-//! shows, and when the full-screen controls hide. Times are passed in so the
-//! rules are testable.
+//! Call view logic with no GPUI in it: how tiles fill the space the call
+//! has, who the "follow the speaker" mode shows, and when the full-screen
+//! controls hide. Sizes and times are passed in so the rules are testable.
 use std::time::{Duration, Instant};
 
 /// Someone must speak this long, without a break, before the view moves to them.
@@ -19,10 +19,14 @@ pub(crate) enum CallFocus {
     Screen(String),
 }
 
-const GAP: f32 = 8.;
+/// Space between tiles.
+pub(crate) const GAP: f32 = 8.;
+/// No tile gets smaller than this, however crowded the call.
+const MIN_TILE_WIDTH: f32 = 96.;
 
-/// The largest 16:9 tile size that fits `count` tiles in the given area, with
-/// the number of columns that gives it.
+/// The largest 16:9 tile size that fits `count` equal tiles in the area, as
+/// Discord and Teams lay out a gallery: every tile the same size, growing and
+/// shrinking with the window.
 pub(crate) fn fit_grid(count: usize, width: f32, height: f32) -> (f32, f32) {
     let count = count.max(1);
     let best = (1..=count)
@@ -33,10 +37,109 @@ pub(crate) fn fit_grid(count: usize, width: f32, height: f32) -> (f32, f32) {
             by_width.min(by_height)
         })
         .fold(0., f32::max)
-        // A lone tile shouldn't swallow a huge stage.
-        .clamp(96., 560.);
+        .max(MIN_TILE_WIDTH);
     (best.floor(), (best * 9. / 16.).floor())
 }
+
+/// Where everyone else goes while one tile is in the spotlight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rail {
+    /// A row under the spotlight, for tall or narrow stages.
+    Bottom,
+    /// A column beside it, for wide stages (Element Call, Jitsi).
+    Side,
+}
+
+/// One large tile with a rail of everyone else beside or under it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Spotlight {
+    /// The largest 16:9 box for the person in the spotlight.
+    pub main: (f32, f32),
+    /// The whole area left for the spotlight, which a shared screen fills,
+    /// keeping its own shape inside.
+    pub main_area: (f32, f32),
+    /// Each rail tile; zero when nobody else is shown.
+    pub strip: (f32, f32),
+    pub rail: Rail,
+}
+
+/// A stage at least this much wider than tall puts the rail at the side.
+const SIDE_RAIL_ASPECT: f32 = 1.6;
+
+/// Splits the area between the spotlight and a rail of `others` tiles. The
+/// rail grows with the area, within readable limits.
+pub(crate) fn spotlight(others: usize, width: f32, height: f32) -> Spotlight {
+    let fit = |w: f32, h: f32| {
+        let main_w = w.min(h * 16. / 9.).max(MIN_TILE_WIDTH);
+        (main_w.floor(), (main_w * 9. / 16.).floor())
+    };
+    if others == 0 {
+        return Spotlight {
+            main: fit(width, height),
+            main_area: (width.floor(), height.floor()),
+            strip: (0., 0.),
+            rail: Rail::Bottom,
+        };
+    }
+    if width >= height * SIDE_RAIL_ASPECT {
+        let rail_w = (width * 0.18).clamp(140., 240.).floor();
+        let area = ((width - rail_w - GAP).floor(), height.floor());
+        return Spotlight {
+            main: fit(area.0, area.1),
+            main_area: area,
+            strip: (rail_w, (rail_w * 9. / 16.).floor()),
+            rail: Rail::Side,
+        };
+    }
+    let strip_h = (height * 0.18).clamp(54., 132.).floor();
+    let area = (width.floor(), (height - strip_h - GAP).max(90.).floor());
+    Spotlight {
+        main: fit(area.0, area.1),
+        main_area: area,
+        strip: ((strip_h * 16. / 9.).floor(), strip_h),
+        rail: Rail::Bottom,
+    }
+}
+
+/// Your own picture-in-picture over the other person's tile in a one-to-one
+/// call, as in FaceTime, Element Call and Discord.
+pub(crate) fn picture_in_picture(tile_w: f32, tile_h: f32) -> (f32, f32) {
+    let w = (tile_w * 0.22)
+        .clamp(96., 260.)
+        .min(tile_h * 0.4 * 16. / 9.)
+        .floor();
+    (w, (w * 9. / 16.).floor())
+}
+
+/// Below this height a tile keeps its avatar clear of the name label.
+pub(crate) const SMALL_TILE: f32 = 140.;
+/// The label's band at the bottom of a tile, kept clear in small tiles.
+pub(crate) const LABEL_ROOM: f32 = 26.;
+
+/// The avatar for a tile without video: about a third of the tile's short
+/// side, and in a small tile no taller than the space above the name label.
+pub(crate) fn tile_avatar(width: f32, height: f32) -> f32 {
+    let size = (width.min(height) * 0.36).clamp(20., 128.);
+    if height < SMALL_TILE {
+        size.min((height - LABEL_ROOM) * 0.7).max(16.).floor()
+    } else {
+        size.floor()
+    }
+}
+
+/// The call stage's height in the conversation when nobody has dragged it:
+/// about half the window, leaving room for the chat.
+pub(crate) fn default_stage_height(window_height: f32) -> f32 {
+    clamp_stage_height(window_height * 0.5, window_height)
+}
+
+/// Keeps a dragged call stage tall enough for the tiles and the controls,
+/// and short enough to leave the composer and some chat.
+pub(crate) fn clamp_stage_height(height: f32, window_height: f32) -> f32 {
+    let max = (window_height - 260.).max(MIN_STAGE_HEIGHT);
+    height.clamp(MIN_STAGE_HEIGHT, max).floor()
+}
+const MIN_STAGE_HEIGHT: f32 = 200.;
 
 /// Debounces the raw voice-activity flags into one stable pick.
 #[derive(Debug, Default)]
@@ -158,6 +261,62 @@ mod tests {
                 .is_some();
             assert!(cols, "{count} tiles of {w}x{h} don't fit");
         }
+    }
+
+    #[test]
+    fn a_lone_tile_fills_the_stage_and_tiles_never_vanish() {
+        // One person in a big window gets a big tile, as in Discord.
+        let (w, h) = fit_grid(1, 1600., 800.);
+        assert_eq!((w, h), (1422., 800.));
+        // Even a crowd keeps a usable minimum.
+        assert_eq!(fit_grid(40, 300., 200.).0, MIN_TILE_WIDTH);
+    }
+
+    #[test]
+    fn spotlight_puts_the_rail_beside_wide_stages_and_under_tall_ones() {
+        let wide = spotlight(3, 1600., 600.);
+        assert_eq!(wide.rail, Rail::Side);
+        assert!(wide.main_area.0 + GAP + wide.strip.0 <= 1600.);
+        let tall = spotlight(3, 900., 800.);
+        assert_eq!(tall.rail, Rail::Bottom);
+        assert!(tall.main_area.1 + GAP + tall.strip.1 <= 800.);
+        // The rail grows with the stage.
+        assert!(spotlight(3, 1200., 1000.).strip.1 > spotlight(3, 600., 500.).strip.1);
+        for layout in [wide, tall] {
+            assert!(layout.main.0 <= layout.main_area.0);
+            assert!(layout.main.1 <= layout.main_area.1);
+        }
+        // Alone in the spotlight, there's no rail to leave room for.
+        let alone = spotlight(0, 1000., 500.);
+        assert_eq!(alone.strip, (0., 0.));
+        assert_eq!(alone.main_area, (1000., 500.));
+    }
+
+    #[test]
+    fn picture_in_picture_stays_small_inside_the_tile() {
+        let (w, h) = picture_in_picture(1200., 675.);
+        assert_eq!((w, h), (260., 146.));
+        let (w, h) = picture_in_picture(400., 225.);
+        assert!(w <= 400. * 0.3 && h <= 225. * 0.4);
+    }
+
+    #[test]
+    fn the_stage_leaves_room_for_the_chat() {
+        assert_eq!(default_stage_height(1000.), 500.);
+        // A drag can't swallow the composer or squash the tiles.
+        assert_eq!(clamp_stage_height(2000., 1000.), 740.);
+        assert_eq!(clamp_stage_height(50., 1000.), MIN_STAGE_HEIGHT);
+        // A tiny window still gets a usable stage.
+        assert_eq!(clamp_stage_height(300., 400.), MIN_STAGE_HEIGHT);
+    }
+
+    #[test]
+    fn avatars_grow_with_the_tile() {
+        assert!(tile_avatar(800., 450.) > tile_avatar(160., 90.));
+        assert_eq!(tile_avatar(2000., 2000.), 128.);
+        // A filmstrip tile leaves the label its own band.
+        let (w, h) = (120., 67.);
+        assert!(tile_avatar(w, h) <= h - LABEL_ROOM);
     }
 
     #[test]

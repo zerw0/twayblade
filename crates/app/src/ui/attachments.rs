@@ -9,6 +9,60 @@ pub(crate) enum AttachmentSource {
     Bytes(String, Vec<u8>),
 }
 
+/// A pasted image as a file to send. Formats every Matrix client shows keep
+/// their bytes, named after their real type; others (macOS often offers only
+/// TIFF) become PNG. Undecodable data is sent unchanged.
+fn pasted_image(format: ImageFormat, bytes: &[u8]) -> (String, Vec<u8>) {
+    let kept = match format {
+        ImageFormat::Png => Some("png"),
+        ImageFormat::Jpeg => Some("jpg"),
+        ImageFormat::Gif => Some("gif"),
+        ImageFormat::Webp => Some("webp"),
+        _ => None,
+    };
+    if let Some(extension) = kept {
+        return (format!("Pasted image.{extension}"), bytes.to_vec());
+    }
+    let png = image::load_from_memory(bytes).ok().and_then(|decoded| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        decoded
+            .write_to(&mut out, image::ImageFormat::Png)
+            .ok()
+            .map(|()| out.into_inner())
+    });
+    match png {
+        Some(png) => ("Pasted image.png".into(), png),
+        None => ("Pasted image".into(), bytes.to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod pasted_image_tests {
+    use super::{ImageFormat, pasted_image};
+
+    #[test]
+    fn tiff_becomes_png_and_png_keeps_its_bytes() {
+        let pixels = image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]));
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut tiff, image::ImageFormat::Tiff)
+            .expect("encode tiff");
+        let (name, bytes) = pasted_image(ImageFormat::Tiff, tiff.get_ref());
+        assert_eq!(name, "Pasted image.png");
+        assert_eq!(
+            image::guess_format(&bytes).expect("format"),
+            image::ImageFormat::Png
+        );
+        let (name, kept) = pasted_image(ImageFormat::Png, &bytes);
+        assert_eq!((name.as_str(), kept), ("Pasted image.png", bytes.clone()));
+        let (name, _) = pasted_image(ImageFormat::Jpeg, b"jpeg");
+        assert_eq!(name, "Pasted image.jpg");
+        // Data that doesn't decode is passed on for the server to judge.
+        let (name, junk) = pasted_image(ImageFormat::Bmp, b"nope");
+        assert_eq!((name.as_str(), junk), ("Pasted image", b"nope".to_vec()));
+    }
+}
+
 #[derive(Default)]
 struct Thumbnails(std::collections::HashMap<usize, (std::sync::Weak<Vec<u8>>, Arc<RenderImage>)>);
 impl Global for Thumbnails {}
@@ -325,9 +379,10 @@ impl MatrixApp {
         for entry in &clipboard.entries {
             match entry {
                 ClipboardEntry::Image(image) => {
+                    let (name, bytes) = pasted_image(image.format, &image.bytes);
                     self.prepare_attachment(
                         in_thread,
-                        AttachmentSource::Bytes("Pasted image.png".into(), image.bytes.to_vec()),
+                        AttachmentSource::Bytes(name, bytes),
                         window,
                         cx,
                     );
