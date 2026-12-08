@@ -3284,21 +3284,89 @@ fn shared_screen_can_be_focused_and_released(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn follow_speaker_toggle_changes_the_preference(cx: &mut TestAppContext) {
+    use gpui_kit::test::{TestEventExt, TestQueryExt};
     let (window, app) = preview_window(cx);
     cx.update(|cx| app.update(cx, |app, _| app.preview_call("--preview-call-group")));
     cx.update(|cx| assert!(!app.read(cx).preferences.calls.follow_speaker));
+    // Following lives in the call settings menu.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("call-follow", cx);
+        window.click("call-settings", cx);
+    })
+    .expect("open call settings");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let point = window.find_by_label("Follow the Speaker").bounds().center();
+        window.pointer_move(point, None, cx);
+        window.pointer_down(point, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(point, gpui_kit::MouseButton::Left, cx);
     })
     .expect("turn follow on");
+    cx.run_until_parked();
     cx.update(|cx| assert!(app.read(cx).preferences.calls.follow_speaker));
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("call-follow", cx);
+        window.click("call-settings", cx);
+    })
+    .expect("open call settings again");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let point = window.find_by_label("Follow the Speaker").bounds().center();
+        window.pointer_move(point, None, cx);
+        window.pointer_down(point, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(point, gpui_kit::MouseButton::Left, cx);
     })
     .expect("turn follow off");
     cx.update(|cx| assert!(!app.read(cx).preferences.calls.follow_speaker));
+}
+
+#[gpui_kit::test]
+fn full_screen_focus_keeps_every_tile_above_the_controls(cx: &mut TestAppContext) {
+    use crate::ui::call_layout::CallFocus;
+    let (window, app) = preview_window(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.preview_call("--preview-call-fullscreen");
+            app.call_focus = Some(CallFocus::Person(
+                "@alex:preview.invalid".into(),
+                "PREVIEW".into(),
+            ));
+        })
+    });
+    for percent in [100, 150] {
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.preferences.appearance.scale = percent;
+                app.appearance_changed(window, cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The controls bar is centred on its buttons.
+            let controls = window.find("call-leave").bounds();
+            let me = app.read(cx).snapshot.user_id.clone();
+            let mut ids: Vec<String> = ["alex", "kai", "mira", "sam"]
+                .iter()
+                .map(|name| format!("call-tile-@{name}:preview.invalid-PREVIEW"))
+                .collect();
+            ids.push(format!("call-tile-{me}-PREVIEW"));
+            for id in ids {
+                let tile = window
+                    .find(gpui_kit::SharedString::from(id.clone()))
+                    .bounds();
+                assert!(
+                    tile.top() >= px(0.),
+                    "{id} starts above the window at {percent}%"
+                );
+                assert!(
+                    tile.bottom() <= controls.top(),
+                    "{id} runs under the controls at {percent}%: {tile:?} vs {controls:?}"
+                );
+            }
+        })
+        .expect("full-screen layout");
+    }
 }
 
 #[gpui_kit::test]
@@ -5782,4 +5850,75 @@ fn message_toolbar_stays_open_on_the_way_to_it(cx: &mut TestAppContext) {
         })
         .expect("hover walk");
     }
+}
+
+#[gpui_kit::test]
+fn dragging_the_divider_resizes_the_call_and_double_click_resets_it(cx: &mut TestAppContext) {
+    use gpui_kit::point;
+    use gpui_kit::test::TestEventExt;
+    let (window, app) = preview_window(cx);
+    cx.update(|cx| app.update(cx, |app, _| app.preview_call("--preview-call-video")));
+    let height = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| {
+            // The divider sits on the stage's bottom edge.
+            f32::from(window.find("call-stage-divider").bounds().center().y)
+        })
+        .expect("stage")
+    };
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .expect("render");
+    let before = height(cx);
+    cx.update_window(window, |_, window, cx| {
+        let start = window.find("call-stage-divider").bounds().center();
+        let end = point(start.x, start.y - px(120.));
+        window.pointer_down(start, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+        window.pointer_move(end, Some(gpui_kit::MouseButton::Left), cx);
+        window.pointer_up(end, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .expect("drag the divider up");
+    let after = height(cx);
+    assert!((before - after - 120.).abs() < 2., "{before} -> {after}");
+    cx.update(|cx| assert!(app.read(cx).preferences.calls.stage_height.is_some()));
+    cx.update(|cx| {
+        assert!(
+            app.read(cx).call_resize.get().is_none(),
+            "the drag ends on release"
+        )
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.double_click("call-stage-divider", cx);
+        window.render_frame(cx);
+    })
+    .expect("double-click the divider");
+    cx.update(|cx| assert!(app.read(cx).preferences.calls.stage_height.is_none()));
+    assert!((height(cx) - before).abs() < 1.);
+}
+
+#[gpui_kit::test]
+fn one_to_one_call_shows_you_in_a_corner_of_the_other_person(cx: &mut TestAppContext) {
+    let (window, app) = preview_window(cx);
+    cx.update(|cx| app.update(cx, |app, _| app.preview_call("--preview-call-direct")));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let me = app.read(cx).snapshot.user_id.clone();
+        let them = window
+            .find("call-tile-@alex:preview.invalid-PREVIEW")
+            .bounds();
+        let you = window
+            .find(gpui_kit::SharedString::from(format!(
+                "call-tile-{me}-PREVIEW"
+            )))
+            .bounds();
+        // You are small and inside their tile's bottom-right corner.
+        assert!(f32::from(them.size.width) > f32::from(you.size.width) * 3.);
+        assert!(them.contains(&you.origin) && them.contains(&you.bottom_right()));
+        assert!(you.center().x > them.center().x && you.center().y > them.center().y);
+    })
+    .expect("one-to-one layout");
 }

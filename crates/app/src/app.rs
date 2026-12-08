@@ -577,6 +577,11 @@ pub(super) struct MatrixApp {
     pub(super) call_volume_sent: Option<std::time::Instant>,
     /// The measured size of the call stage, for fitting the camera grid.
     pub(super) call_stage_size: std::rc::Rc<std::cell::Cell<gpui_kit::gpui::Size<Pixels>>>,
+    /// The tile area as last laid out, measured so tiles fill it exactly.
+    pub(super) call_area_size: std::rc::Rc<std::cell::Cell<gpui_kit::gpui::Size<Pixels>>>,
+    /// While the call/chat divider is dragged: the pointer's start (window
+    /// pixels) and the stage height then (layout points).
+    pub(super) call_resize: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
     /// Participant IDs whose tile menu is open.
     pub(super) call_menu: Option<String>,
     /// Repaints once a second during a call for its duration.
@@ -987,6 +992,8 @@ impl MatrixApp {
             call_volume: HashMap::new(),
             call_volume_sent: None,
             call_stage_size: Default::default(),
+            call_area_size: Default::default(),
+            call_resize: Default::default(),
             call_menu: None,
             call_clock: None,
             ringtone: None,

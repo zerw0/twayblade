@@ -70,6 +70,8 @@ where
 pub(super) struct Calls {
     /// Show whoever is talking, once they have spoken for about a second.
     pub follow_speaker: bool,
+    /// The call's height above the chat, in layout points, once dragged.
+    pub stage_height: Option<u16>,
 }
 impl Default for Preferences {
     fn default() -> Self {
