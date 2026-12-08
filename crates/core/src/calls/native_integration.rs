@@ -161,6 +161,27 @@ async fn native_matrixrtc_audio_and_video() {
         }
     }).await,"stopping the share removes it on both sides");
     println!("native-native screen share: received as screen, decrypted frames, stop removes it");
+    // Sharing again after a stop must publish a new encrypted track, not fail
+    // on state left behind by the first share.
+    publish_generated(&mut call_a, &mut tasks, true).await;
+    checked(timeout(Duration::from_secs(45),async{
+        loop{
+            tokio::select!{r=call_a.updates.changed()=>checked(r,"Alice second share update"),r=call_b.updates.changed()=>checked(r,"Bob second share update")}
+            let received = shown(&call_b,false).and_then(|id|call_b.video_tracks().get(&id)).is_some_and(|frame|frame.latest().is_some());
+            if received && call_a.updates.borrow().local.screen == super::ScreenShare::Live {break;}
+        }
+    }).await,"a second share after stopping is received and decrypted");
+    checked(
+        call_a.control(NativeControl::Screen(false)),
+        "stop the second screen share",
+    );
+    checked(timeout(Duration::from_secs(30),async{
+        loop{
+            tokio::select!{r=call_a.updates.changed()=>checked(r,"Alice second unshare update"),r=call_b.updates.changed()=>checked(r,"Bob second unshare update")}
+            if shown(&call_b,false).is_none() && call_a.updates.borrow().local.screen == super::ScreenShare::Off {break;}
+        }
+    }).await,"stopping the second share removes it");
+    println!("native-native screen share: a second share after stopping is received and decrypted");
     assert!(
         matches!(
             NativeCall::start(&accounts[0], room.room_id().as_str(), false).await,

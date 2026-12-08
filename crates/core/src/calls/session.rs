@@ -413,7 +413,7 @@ impl NativeCall {
         let screen_timeout = self.screen_timeout;
         tokio::select! {
             _ = async move { match screen_timeout {Some(at)=>tokio::time::sleep_until(at).await,None=>std::future::pending().await} } => {
-                self.state.error=Some(ScreenError::SelectionTimeout.into());
+                self.control_failed(ScreenError::SelectionTimeout.into());
                 self.stop_screen().await;
             }
             status = async move { match screen { Some(events) => events.recv().await, None => std::future::pending().await } } => {
@@ -426,12 +426,12 @@ impl NativeCall {
                         }
                         Err(error) => {
                             self.stop_screen().await;
-                            self.state.error = Some(error.into());
+                            self.control_failed(error.into());
                         }
                     }
                 } else if status != Some(ScreenStatus::Live) {
                     if let Some(ScreenStatus::Failed(error)) = status {
-                        self.state.error = Some(CallError::ScreenCapture(error));
+                        self.control_failed(CallError::ScreenCapture(error));
                     }
                     // Picker cancelled, sharing stopped from the system, or capture failed.
                     self.stop_screen().await;
@@ -492,7 +492,10 @@ impl NativeCall {
                         self.leave().await?;
                     }
                     Some(DriverCommand::Control(control)) => {
-                        self.state.error = self.control(control).await.err();
+                        self.state.error = None;
+                        if let Err(error) = self.control(control).await {
+                            self.control_failed(error);
+                        }
                     }
                     #[cfg(test)]
                     Some(DriverCommand::Video(source, false, response)) => {
@@ -578,6 +581,11 @@ impl NativeCall {
             };
         }
         Ok(())
+    }
+    /// Records a failed control for the call's error and its notice.
+    fn control_failed(&mut self, error: CallError) {
+        self.state.error = Some(error);
+        self.event(CallEvent::ControlFailed(error));
     }
     fn event(&mut self, event: CallEvent) {
         self.event_serial = self.event_serial.wrapping_add(1);

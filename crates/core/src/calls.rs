@@ -162,6 +162,9 @@ pub enum CallEvent {
         kind: DeviceKind,
         error: CallError,
     },
+    /// A control the user asked for (camera, screen share, device…) failed,
+    /// or a screen share stopped on its own. The call itself continues.
+    ControlFailed(CallError),
 }
 #[derive(Clone, Debug)]
 pub struct CallState {
