@@ -28,6 +28,11 @@ const BASE_SCALE: f32 = if cfg!(test) { 1. } else { 1.2 };
 pub(super) fn scaled_px(value: f32) -> Pixels {
     gpui_kit::px(value * UI_SCALE.with(|scale| scale.get()))
 }
+/// How many window points one layout point takes: the Settings size times
+/// the base scale. Layout that measures the window divides by this.
+pub(super) fn ui_scale() -> f32 {
+    UI_SCALE.with(|scale| scale.get())
+}
 use scaled_px as px;
 pub(super) fn font_or_default(
     saved: Option<&str>,
