@@ -5,6 +5,9 @@ use twayblade_core::conversation::TimelineStatus;
 
 /// How long a room may load before the view offers to try again.
 const LOAD_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Loading placeholders wait this long: a room that is already cached opens
+/// within it, and placeholders would only flash.
+const SKELETON_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RoomLoad {
@@ -246,7 +249,15 @@ impl MatrixApp {
 
         let call_banner = self.call_banner(&room.id, cx);
         let body = if self.groups.is_empty() && load == RoomLoad::Loading {
-            self.timeline_skeleton(cx)
+            let waiting = self
+                .room_loading
+                .as_ref()
+                .is_some_and(|(id, since, _)| *id == room.id && since.elapsed() < SKELETON_DELAY);
+            if waiting {
+                div().flex_1().into_any_element()
+            } else {
+                self.timeline_skeleton(cx)
+            }
         } else if self.groups.is_empty() && load != RoomLoad::Ready {
             self.room_load_error(load, cx)
         } else if self.groups.is_empty() && !voice_channel {
@@ -968,8 +979,13 @@ impl MatrixApp {
         {
             return;
         }
+        // Wake the view to show placeholders, then the slow-load message.
         let wake = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(LOAD_LIMIT).await;
+            cx.background_executor().timer(SKELETON_DELAY).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+            cx.background_executor()
+                .timer(LOAD_LIMIT - SKELETON_DELAY)
+                .await;
             let _ = this.update(cx, |_, cx| cx.notify());
         });
         self.room_loading = Some((room, std::time::Instant::now(), wake));

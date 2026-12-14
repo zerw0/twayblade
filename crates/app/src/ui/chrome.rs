@@ -530,6 +530,23 @@ impl MatrixApp {
                         this.unhovered_room = this.hovered_room.take();
                         cx.notify();
                     }
+                    // The fade-out plays once: forget the row it played on, or
+                    // rebuilding that row (a reorder, a scroll) plays it again.
+                    if this.unhovered_room.is_some() {
+                        let left = this.unhovered_room.clone();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(crate::ui::motion::HOVER)
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.unhovered_room == left {
+                                    this.unhovered_room = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 })
             })
             .child(row)

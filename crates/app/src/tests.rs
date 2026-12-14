@@ -2045,6 +2045,16 @@ fn room_rows_track_the_hovered_row_and_the_one_it_left(cx: &mut TestAppContext) 
         assert_eq!(app.hovered_room.as_deref(), Some("alex"));
         assert_eq!(app.unhovered_room.as_deref(), Some("notes"));
     });
+    // Once its fade-out has played, the row it left is forgotten, so
+    // rebuilding that row later cannot play the fade-out again.
+    cx.background_executor
+        .advance_clock(crate::ui::motion::HOVER * 2);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.hovered_room.as_deref(), Some("alex"));
+        assert_eq!(app.unhovered_room, None);
+    });
 }
 
 #[gpui_kit::test]
@@ -2923,6 +2933,12 @@ fn two_finger_swipe_right_replies_and_scrolls_do_not(cx: &mut TestAppContext) {
     // A short swipe springs back without replying.
     gesture(&[(0., 0.), (10., 0.), (20., 0.), (0., 0.)], cx);
     assert!(!replying(cx), "a short swipe does not reply");
+    // The slide back plays once; a row rebuilt later must not slide again.
+    cx.update(|cx| assert!(app.read(cx).swipe.returning.is_some()));
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    cx.update(|cx| assert!(app.read(cx).swipe.returning.is_none()));
     // A mostly vertical scroll is a scroll, however far it drifts sideways.
     gesture(
         &[(0., 0.), (2., -20.), (30., -40.), (40., 0.), (0., 0.)],

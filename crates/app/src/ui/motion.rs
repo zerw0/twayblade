@@ -11,7 +11,7 @@ use std::time::Duration;
 #[allow(dead_code)]
 pub(crate) const FAST: Duration = Duration::from_millis(120);
 /// A row's hover fill fading in or out.
-const HOVER: Duration = Duration::from_millis(150);
+pub(crate) const HOVER: Duration = Duration::from_millis(150);
 /// Panels, popovers and dialogs arriving.
 pub(crate) const ENTER: Duration = Duration::from_millis(200);
 /// Distance an entering popover rises, in points.

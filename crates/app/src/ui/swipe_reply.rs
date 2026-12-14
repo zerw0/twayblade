@@ -24,7 +24,7 @@ pub(crate) struct SwipeReply {
     /// The message under an ongoing trackpad gesture.
     tracking: Option<Tracking>,
     /// The message sliding back, from where, and a key for its animation.
-    returning: Option<(String, f32, u64)>,
+    pub(crate) returning: Option<(String, f32, u64)>,
     returns: u64,
     /// The swipeable message under the pointer (its full-width row).
     pub(crate) hovered: Option<String>,
@@ -142,11 +142,32 @@ impl MatrixApp {
         if tracking.offset > 0. {
             self.swipe.returns += 1;
             self.swipe.returning = Some((id.to_owned(), tracking.offset, self.swipe.returns));
+            self.end_swipe_return(cx);
         }
         if reply && tracking.offset >= TRIGGER {
             self.start_reply(id.to_owned(), window, cx);
         }
         cx.notify();
+    }
+
+    /// Forgets the slide back once it has played; a row rebuilt later (scrolled
+    /// out of the list and back) would otherwise slide back again.
+    fn end_swipe_return(&self, cx: &mut Context<Self>) {
+        let returns = self.swipe.returns;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RETURN).await;
+            let _ = this.update(cx, |this, _| {
+                if this
+                    .swipe
+                    .returning
+                    .as_ref()
+                    .is_some_and(|(.., key)| *key == returns)
+                {
+                    this.swipe.returning = None;
+                }
+            });
+        })
+        .detach();
     }
 
     /// Lets go of a gesture that stopped sending events without ending.
@@ -166,6 +187,7 @@ impl MatrixApp {
                         this.swipe.returns += 1;
                         this.swipe.returning =
                             Some((tracking.message, tracking.offset, this.swipe.returns));
+                        this.end_swipe_return(cx);
                         cx.notify();
                     }
                     true
