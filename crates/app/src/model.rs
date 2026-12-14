@@ -167,19 +167,58 @@ pub(super) fn grouped_with_boundaries(
 }
 
 // Preserve plain text when using Kit's selectable text renderer. Escape markup
-// so message content cannot become remote images or change formatting.
+// so message content cannot become remote images or change formatting. Bare
+// http(s) links stay clickable: escaping would hide them from the renderer.
 pub(super) fn plain_text(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
+    linkified(text, &mut result, |ch, out| {
+        if ch == '\n' {
+            out.push_str("  ");
+        }
+        out.push(ch);
+    });
+    result
+}
+
+fn escape_markdown(text: &str, out: &mut String) {
     for ch in text.chars() {
         if ch.is_ascii_punctuation() {
-            result.push('\\');
+            out.push('\\');
         }
-        if ch == '\n' {
-            result.push_str("  ");
-        }
-        result.push(ch);
+        out.push(ch);
     }
-    result
+}
+
+/// Escaped markdown for `text`, with each bare http(s) link as a markdown
+/// link. `space` writes one whitespace character.
+fn linkified(text: &str, out: &mut String, space: impl Fn(char, &mut String)) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let word = rest
+            .find(|ch: char| !ch.is_whitespace())
+            .unwrap_or(rest.len());
+        for ch in rest[..word].chars() {
+            space(ch, out);
+        }
+        rest = &rest[word..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        match bare_link(word).and_then(|(before, link, after)| {
+            let url = url::Url::parse(link).ok()?;
+            matches!(url.scheme(), "http" | "https").then_some((before, link, url, after))
+        }) {
+            // The serialised URL is percent-encoded, so it cannot close `<…>`.
+            Some((before, link, url, after)) => {
+                escape_markdown(before, out);
+                out.push('[');
+                escape_markdown(link, out);
+                out.push_str(&format!("](<{url}>)"));
+                escape_markdown(after, out);
+            }
+            None => escape_markdown(word, out),
+        }
+        rest = &rest[end..];
+    }
 }
 
 /// `--preview-showcase`: the offline preview with a believable team
@@ -919,6 +958,21 @@ mod tests {
             "\\!\\[a\\]\\(https\\:\\/\\/example\\.org\\/a\\)  \nx"
         );
     }
+
+    #[test]
+    fn plaintext_renderer_keeps_bare_links_clickable() {
+        assert_eq!(
+            plain_text("see (https://example.org/a?b=1)."),
+            "see \\([https\\:\\/\\/example\\.org\\/a\\?b\\=1](<https://example.org/a?b=1>)\\)\\."
+        );
+        // Angle brackets and markup in a link cannot escape its destination.
+        assert_eq!(
+            plain_text("https://e.org/<b>x"),
+            "[https\\:\\/\\/e\\.org\\/\\<b\\>x](<https://e.org/%3Cb%3Ex>)"
+        );
+        assert_eq!(plain_text("https:// x"), "https\\:\\/\\/ x");
+        assert_eq!(plain_text("ftp://e.org"), "ftp\\:\\/\\/e\\.org");
+    }
 }
 
 #[cfg(test)]
@@ -1047,19 +1101,39 @@ mod rich_tests {
 /// never preview, nor do Matrix links.
 pub(crate) fn preview_link(message: &crate::backend::Message) -> Option<String> {
     use crate::backend::MessageKind;
-    use twayblade_core::rich_text::{BlockKind, RichNode, SpanKind};
-    if !matches!(message.kind, MessageKind::Text | MessageKind::Emote)
-        || message.attachment.is_some()
-    {
+    if !matches!(message.kind, MessageKind::Text | MessageKind::Emote) {
         return None;
     }
-    fn web(link: &str) -> Option<String> {
+    first_link(message, true)
+}
+
+/// The link "Copy Link Address" copies: the first http(s) link in a text
+/// message, Matrix links included.
+pub(crate) fn message_link(message: &crate::backend::Message) -> Option<String> {
+    use crate::backend::MessageKind;
+    if !matches!(
+        message.kind,
+        MessageKind::Text | MessageKind::Emote | MessageKind::Notice
+    ) {
+        return None;
+    }
+    first_link(message, false)
+}
+
+fn first_link(message: &crate::backend::Message, skip_matrix: bool) -> Option<String> {
+    use twayblade_core::rich_text::{BlockKind, RichNode, SpanKind};
+    if message.attachment.is_some() {
+        return None;
+    }
+    let web = |link: &str| -> Option<String> {
         let url = url::Url::parse(link).ok()?;
         (matches!(url.scheme(), "http" | "https")
-            && url.host_str().is_some_and(|host| host != "matrix.to"))
+            && url
+                .host_str()
+                .is_some_and(|host| !(skip_matrix && host == "matrix.to")))
         .then(|| url.to_string())
-    }
-    fn in_rich(nodes: &[RichNode]) -> Option<String> {
+    };
+    fn in_rich(nodes: &[RichNode], web: &dyn Fn(&str) -> Option<String>) -> Option<String> {
         nodes.iter().find_map(|node| match node {
             RichNode::Text(_) => None,
             RichNode::Span {
@@ -1074,11 +1148,13 @@ pub(crate) fn preview_link(message: &crate::backend::Message) -> Option<String> 
                 kind: SpanKind::Link { target },
                 ..
             } => web(target),
-            RichNode::Span { children, .. } | RichNode::Block { children, .. } => in_rich(children),
+            RichNode::Span { children, .. } | RichNode::Block { children, .. } => {
+                in_rich(children, web)
+            }
         })
     }
     if let Some(rich) = &message.rich
-        && let Some(link) = in_rich(&rich.nodes)
+        && let Some(link) = in_rich(&rich.nodes, &web)
     {
         return Some(link);
     }
@@ -1092,16 +1168,32 @@ pub(crate) fn preview_link(message: &crate::backend::Message) -> Option<String> 
         if in_code {
             continue;
         }
-        let candidate = word
-            .trim_start_matches(['(', '<', '[', '"', '\''])
-            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>', ']', '"', '\'']);
-        if (candidate.starts_with("https://") || candidate.starts_with("http://"))
+        if let Some((_, candidate, _)) = bare_link(word)
             && let Some(link) = web(candidate)
         {
             return Some(link);
         }
     }
     None
+}
+
+/// A bare http(s) link in one whitespace-free word: the text before it, the
+/// link, and the punctuation after it.
+fn bare_link(word: &str) -> Option<(&str, &str, &str)> {
+    let start = word.find("https://").or_else(|| word.find("http://"))?;
+    let (before, rest) = word.split_at(start);
+    if !before
+        .chars()
+        .all(|ch| matches!(ch, '(' | '<' | '[' | '"' | '\''))
+    {
+        return None;
+    }
+    let link = rest.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>', ']', '"', '\'']);
+    // "https://" alone is not a link.
+    if link.len() <= "https://".len() {
+        return None;
+    }
+    Some((before, link, &rest[link.len()..]))
 }
 
 /// The user a mention (pill) links to: `https://matrix.to/#/@user:server`,
@@ -1171,6 +1263,22 @@ mod preview_link_tests {
         let mut notice = text("https://example.org");
         notice.kind = MessageKind::Notice;
         assert_eq!(preview_link(&notice), None);
+    }
+
+    #[test]
+    fn copy_link_address_takes_the_link_in_the_message() {
+        use super::message_link;
+        assert_eq!(
+            message_link(&text("look: https://matrix.to/#/@a:example.org")).as_deref(),
+            Some("https://matrix.to/#/@a:example.org")
+        );
+        let mut notice = text("bot says https://example.org");
+        notice.kind = MessageKind::Notice;
+        assert_eq!(
+            message_link(&notice).as_deref(),
+            Some("https://example.org/")
+        );
+        assert_eq!(message_link(&text("no links here")), None);
     }
 }
 
@@ -1251,19 +1359,29 @@ fn fence(text: &str, minimum: usize) -> String {
 }
 
 fn rich_inline(nodes: &[twayblade_core::rich_text::RichNode]) -> String {
+    rich_inline_in(nodes, false)
+}
+
+/// `in_link`: inside a link, where bare URLs must not become links again.
+fn rich_inline_in(nodes: &[twayblade_core::rich_text::RichNode], in_link: bool) -> String {
     use twayblade_core::rich_text::{RichNode, SpanKind};
     let mut out = String::new();
     for node in nodes {
         match node {
-            RichNode::Text(text) => out.push_str(&escape_inline(text)),
+            RichNode::Text(text) if in_link => out.push_str(&escape_inline(text)),
+            // HTML text collapses newlines to spaces.
+            RichNode::Text(text) => linkified(text, &mut out, |ch, out| {
+                out.push(if matches!(ch, '\n' | '\r') { ' ' } else { ch })
+            }),
             RichNode::Block { children, .. } => {
                 if !out.is_empty() && !out.ends_with(' ') {
                     out.push(' ');
                 }
-                out.push_str(&rich_inline(children));
+                out.push_str(&rich_inline_in(children, in_link));
             }
             RichNode::Span { kind, children } => {
-                let inner = rich_inline(children);
+                let inner =
+                    rich_inline_in(children, in_link || matches!(kind, SpanKind::Link { .. }));
                 match kind {
                     SpanKind::Strong if !inner.trim().is_empty() => {
                         out.push_str(&format!("**{inner}**"))
@@ -1480,6 +1598,15 @@ mod rich_markdown_tests {
         assert_eq!(
             render("<a href='https://matrix.to/#/@hd:voltized.de'>@hristo</a>"),
             "**[\\@hristo](<https://matrix.to/#/@hd:voltized.de>)**"
+        );
+        // A bare link in formatted text is a link; a link's own text is not linked again.
+        assert_eq!(
+            render("<b>see</b> https://example.org/a."),
+            "**see** [https\\:\\/\\/example\\.org\\/a](<https://example.org/a>)\\."
+        );
+        assert_eq!(
+            render("<a href='https://example.org/'>https://example.org/</a>"),
+            "[https\\:\\/\\/example\\.org\\/](<https://example.org/>)"
         );
         assert_eq!(render("<ul><li>one</li><li>two</li></ul>"), "- one\n- two");
         assert_eq!(render("<ol start='3'><li>x</li></ol>"), "3. x");

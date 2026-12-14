@@ -74,6 +74,10 @@ impl MatrixApp {
             self.link_previews
                 .retain(|_, state| matches!(state, LinkPreviewState::Loading));
         }
+        tracing::debug!(
+            name: "link_preview_requested",
+            pending = wanted.len().min(IN_FLIGHT - in_flight) as u64
+        );
         for url in wanted.into_iter().take(IN_FLIGHT - in_flight) {
             self.link_previews
                 .insert(url.clone(), LinkPreviewState::Loading);
@@ -90,16 +94,22 @@ impl MatrixApp {
                         return;
                     }
                     let state = match result {
-                        Some(preview) => LinkPreviewState::Ready(Arc::new(LinkCard {
+                        Ok(preview) => LinkPreviewState::Ready(Arc::new(LinkCard {
                             url: preview.url,
                             site: preview.site_name,
                             title: preview.title,
                             description: preview.description,
                             image: preview.image_png.map(Arc::new),
                         })),
-                        None => LinkPreviewState::Nothing,
+                        Err(error) => {
+                            if error == twayblade_core::link_preview::LinkPreviewError::Refused {
+                                this.link_previews_refused = true;
+                            }
+                            LinkPreviewState::Nothing
+                        }
                     };
                     let shown = matches!(state, LinkPreviewState::Ready(_));
+                    tracing::debug!(name: "link_preview_result", success = u64::from(shown));
                     this.link_previews.insert(key.clone(), state);
                     if shown {
                         // The row grew: measure it again.

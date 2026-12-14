@@ -1287,7 +1287,9 @@ impl MatrixApp {
                 MessageKind::Text | MessageKind::Emote | MessageKind::Notice
             );
         let body = message.body.clone();
-        let link = event_id
+        // The link in the message, and the link to the message itself.
+        let address = model::message_link(message);
+        let permalink = event_id
             .as_ref()
             .zip(self.navigation.selected_room.as_ref())
             .map(|(event, room)| format!("https://matrix.to/#/{room}/{event}"));
@@ -1376,13 +1378,21 @@ impl MatrixApp {
                     }),
                 );
             }
-            if let Some(link) = link.clone() {
-                menu = menu.item(
-                    PopupMenuItem::new("Copy Link").on_click(move |_, window, cx| {
+            if let Some(link) = address.clone() {
+                menu = menu.item(PopupMenuItem::new("Copy Link Address").on_click(
+                    move |_, window, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                         crate::ui::toast("Link copied", window, cx);
-                    }),
-                );
+                    },
+                ));
+            }
+            if let Some(link) = permalink.clone() {
+                menu = menu.item(PopupMenuItem::new("Copy Message Link").on_click(
+                    move |_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                        crate::ui::toast("Message link copied", window, cx);
+                    },
+                ));
             }
             if editable && let Some(event_id) = event_id.clone() {
                 let (edit_view, edit_event) = (weak.clone(), event_id.clone());

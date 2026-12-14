@@ -490,6 +490,8 @@ pub(super) struct MatrixApp {
     pub(crate) thread_mentions: Vec<twayblade_core::rich_text::Mention>,
     /// Link previews by URL for this account (Settings › Chat).
     pub(crate) link_previews: HashMap<String, crate::ui::link_previews::LinkPreviewState>,
+    /// The homeserver refused a link preview this session (Settings › Chat says so).
+    pub(crate) link_previews_refused: bool,
     /// The search panel under the title-bar field, and its selected row.
     pub(crate) spotlight_open: bool,
     pub(crate) spotlight_selected: usize,
@@ -942,6 +944,7 @@ impl MatrixApp {
             explore_server: None,
             mention_completion: None,
             link_previews: HashMap::new(),
+            link_previews_refused: false,
             mentions: HashMap::new(),
             thread_mentions: Vec::new(),
             spotlight_open: false,
@@ -1181,6 +1184,7 @@ impl MatrixApp {
             self.own_avatar = None;
             self.own_name = None;
             self.link_previews.clear();
+            self.link_previews_refused = false;
             if !snapshot.user_id.is_empty()
                 && let Some(backend) = self.backend.clone()
             {

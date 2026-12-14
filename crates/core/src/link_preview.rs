@@ -33,6 +33,10 @@ pub enum LinkPreviewError {
     InvalidUrl,
     #[error("link_preview_unavailable")]
     Unavailable,
+    /// The homeserver refuses to fetch the page (403): its preview settings
+    /// block it, usually for every link.
+    #[error("link_preview_refused")]
+    Refused,
     /// The page has nothing worth showing (no title or description).
     #[error("link_preview_empty")]
     Empty,
@@ -55,13 +59,33 @@ impl Account {
             self.client.media().get_media_preview(&url, None),
         )
         .await
-        .map_err(|_| LinkPreviewError::Unavailable)?
-        .map_err(|_| LinkPreviewError::Unavailable)?
-        .ok_or(LinkPreviewError::Empty)?;
-        let mut preview = parse_open_graph(&url, raw.get())?;
+        .map_err(|_| {
+            tracing::info!(name: "link_preview_timeout", timeout = 1u64);
+            LinkPreviewError::Unavailable
+        })?
+        .map_err(|error| {
+            // Only the HTTP status: the request URL carries the link.
+            let status = error
+                .as_client_api_error()
+                .map_or(0, |api| u64::from(api.status_code.as_u16()));
+            tracing::info!(name: "link_preview_refused", status);
+            if status == 403 {
+                LinkPreviewError::Refused
+            } else {
+                LinkPreviewError::Unavailable
+            }
+        })?
+        .ok_or_else(|| {
+            tracing::info!(name: "link_preview_no_data", empty = 1u64);
+            LinkPreviewError::Empty
+        })?;
+        let mut preview = parse_open_graph(&url, raw.get()).inspect_err(|_| {
+            tracing::info!(name: "link_preview_unusable", empty = 1u64);
+        })?;
         if let Some(mxc) = image_uri(raw.get()) {
             preview.image_png = self.sticker_thumbnail(mxc, IMAGE_SIZE).await.ok();
         }
+        tracing::debug!(name: "link_preview_ready", success = 1u64);
         Ok(preview)
     }
 }

@@ -1410,6 +1410,37 @@ fn title_search_offers_message_search_and_opens_the_panel(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn escape_in_the_search_field_ends_message_search(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt;
+    let (window, app) = preview_window(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("title-search").click("input-state", cx);
+        window.input("rust", cx);
+        window.render_frame(cx);
+        window.key_down("enter", false, cx);
+    })
+    .expect("search messages");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("close-search").visible());
+        // Back in the field, Escape ends the search rather than only clearing it.
+        window.within("title-search").click("input-state", cx);
+        window.render_frame(cx);
+        window.key_down("escape", false, cx);
+        window.render_frame(cx);
+    })
+    .expect("escape from the field");
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(!app.search_open);
+        assert!(!app.spotlight_open);
+    });
+}
+
+#[gpui_kit::test]
 fn search_panel_shows_recent_conversations_and_opens_a_match(cx: &mut TestAppContext) {
     use gpui_kit::test::TestEventExt;
     let (window, app) = preview_window(cx);
@@ -2850,7 +2881,13 @@ fn the_message_menu_offers_actions_and_asks_before_deleting(cx: &mut TestAppCont
     open_menu(cx);
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        for label in ["Add Reaction…", "Copy Text", "Copy Link", "Edit", "Delete…"] {
+        for label in [
+            "Add Reaction…",
+            "Copy Text",
+            "Copy Message Link",
+            "Edit",
+            "Delete…",
+        ] {
             assert!(window.find_by_label(label).visible(), "missing {label}");
         }
         let point = window.find_by_label("Delete…").bounds().center();
@@ -5921,4 +5958,31 @@ fn one_to_one_call_shows_you_in_a_corner_of_the_other_person(cx: &mut TestAppCon
         assert!(you.center().x > them.center().x && you.center().y > them.center().y);
     })
     .expect("one-to-one layout");
+}
+
+#[gpui_kit::test]
+fn chat_settings_say_when_the_homeserver_refuses_link_previews(cx: &mut TestAppContext) {
+    let (_main_window, app) = preview_window(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.open_settings(crate::ui::settings::Section::Chat, cx)
+        })
+    });
+    let window = cx.update(|cx| app.read(cx).settings.as_ref().unwrap().0);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("link-previews-refused").is_none());
+    })
+    .expect("no note before a refusal");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.link_previews_refused = true;
+            cx.notify();
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("link-previews-refused").visible());
+    })
+    .expect("note after a refusal");
 }

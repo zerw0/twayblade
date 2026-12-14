@@ -288,7 +288,14 @@ impl MatrixApp {
         let query = self.search.read(cx).value().to_string();
         let count = self.spotlight_items(&query).len();
         match event.keystroke.key.as_str() {
-            "escape" => self.close_spotlight(true, window, cx),
+            "escape" => {
+                self.close_spotlight(true, window, cx);
+                // The field holds the message search query: clearing it ends
+                // the search, so its results panel closes too.
+                if self.search_open {
+                    self.dismiss_panel(window, cx);
+                }
+            }
             "down" | "up" if count > 0 => {
                 let step: isize = if event.keystroke.key == "up" { -1 } else { 1 };
                 self.spotlight_selected =

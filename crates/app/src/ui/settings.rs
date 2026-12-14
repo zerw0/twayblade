@@ -1586,6 +1586,7 @@ impl MatrixApp {
     }
 
     fn chat_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = crate::theme::palette(cx);
         let chat = &self.preferences.chat;
         let style = segmented(
             [
@@ -1715,6 +1716,25 @@ impl MatrixApp {
                     .text_color(cx.theme().muted_foreground)
                     .child("Your homeserver fetches the page for a preview, so it sees the link. In encrypted rooms it would otherwise never see it."),
             )
+            .when(self.link_previews_refused && chat.link_previews, |page| {
+                page.child(
+                    h_flex()
+                        .id("link-previews-refused")
+                        .items_start()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(palette.warning_background)
+                        .text_color(palette.warning)
+                        .text_size(px(12.))
+                        .child(Icon::new(IconName::TriangleAlert).xsmall().flex_none())
+                        .child(div().flex_1().min_w_0().whitespace_normal().child(
+                            "Your homeserver refused to fetch link previews. Its administrator can allow them in the server\u{2019}s URL preview settings.",
+                        ))
+                        .test_support(),
+                )
+            })
             .child(self.media_settings(cx))
             .into_any_element()
     }

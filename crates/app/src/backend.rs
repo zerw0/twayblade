@@ -1876,14 +1876,22 @@ impl Backend {
             .block_on(account.sticker_packs(room.as_deref())))
     }
 
-    /// A homeserver link preview. `None` when there is nothing to show or no
-    /// account; failures are not worth a message.
+    /// A homeserver link preview. Without an account there is nothing to show.
     pub(super) fn link_preview(
         &self,
         url: String,
-    ) -> Option<twayblade_core::link_preview::LinkPreview> {
-        let account = self.state.lock().ok()?.account.clone()?;
-        self.runtime.block_on(account.link_preview(url)).ok()
+    ) -> Result<
+        twayblade_core::link_preview::LinkPreview,
+        twayblade_core::link_preview::LinkPreviewError,
+    > {
+        use twayblade_core::link_preview::LinkPreviewError;
+        let account = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.account.clone())
+            .ok_or(LinkPreviewError::Unavailable)?;
+        self.runtime.block_on(account.link_preview(url))
     }
 
     pub(super) fn own_avatar_url(&self) -> Option<String> {
