@@ -21,7 +21,7 @@ mod attachments;
 mod polls;
 mod unread;
 mod viewer;
-pub use attachments::{AttachmentDraft, AttachmentError, sanitize_filename};
+pub use attachments::{AttachmentDraft, AttachmentError, opens_as_program, sanitize_filename};
 pub use polls::{MAX_ANSWERS, MIN_ANSWERS, Poll, PollAnswer, PollDraft};
 pub use viewer::{ImageError, ViewerImage, decode_viewer_image};
 pub(crate) use viewer::{decode_gallery_thumbnail, decode_viewer_bytes};
@@ -482,7 +482,9 @@ fn attachment(filename: &str, size: Option<matrix_sdk::ruma::UInt>) -> Option<At
     Some(Attachment {
         preview_png: None,
         download_needed: false,
-        filename: filename.to_owned(),
+        // Shown as it will be saved: no paths, reserved names or characters
+        // that reorder the text to disguise the file's type.
+        filename: sanitize_filename(filename),
         size: size.map(u64::from),
     })
 }

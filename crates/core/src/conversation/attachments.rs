@@ -46,11 +46,13 @@ pub fn sanitize_filename(name: &str) -> String {
         if result.len() + ch.len_utf8() > 180 {
             break;
         }
-        result.push(if ch.is_control() || "<>:\"|?*".contains(ch) {
-            '_'
-        } else {
-            ch
-        });
+        result.push(
+            if ch.is_control() || reorders_or_hides(ch) || "<>:\"|?*".contains(ch) {
+                '_'
+            } else {
+                ch
+            },
+        );
     }
     let result = result.trim_end_matches([' ', '.']);
     if result.is_empty() {
@@ -70,6 +72,52 @@ pub fn sanitize_filename(name: &str) -> String {
         format!("file_{result}")
     } else {
         result.to_owned()
+    }
+}
+
+/// Bidirectional overrides and invisible characters. They let a sender show
+/// `invoice\u{202E}fdp.exe` as "invoiceexe.pdf", disguising the real type.
+fn reorders_or_hides(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whether opening a file of this name with its default application would run
+/// code (a program, script, installer, shortcut or disk image) rather than
+/// show a document. Attachments like these are saved but never opened from
+/// the app: the person opens them from their folder, where the OS warns.
+pub fn opens_as_program(name: &str) -> bool {
+    #[rustfmt::skip]
+    const PROGRAMS: &[&str] = &[
+        // Windows
+        "exe", "com", "scr", "pif", "bat", "cmd", "msi", "msp", "mst", "msix", "msixbundle",
+        "appx", "appxbundle", "appinstaller", "appref-ms", "application", "vb", "vbs", "vbe",
+        "js", "jse", "wsf", "wsh", "wsc", "ws", "hta", "cpl", "lnk", "url", "reg", "ps1", "psm1",
+        "psd1", "ps1xml", "psc1", "inf", "scf", "dll", "ocx", "sys", "gadget", "msc", "xll",
+        "chm", "hlp", "website", "settingcontent-ms", "library-ms", "search-ms", "diagcab",
+        "iso", "img", "vhd", "vhdx", "udf",
+        // macOS
+        "app", "command", "tool", "terminal", "pkg", "mpkg", "dmg", "workflow", "action",
+        "scpt", "scptd", "applescript", "osax", "webloc", "fileloc", "inetloc", "kext",
+        "prefpane", "bundle", "plugin",
+        // Linux and cross-platform
+        "desktop", "sh", "bash", "zsh", "csh", "ksh", "fish", "run", "bin", "out", "elf",
+        "appimage", "flatpakref", "flatpak", "snap", "deb", "rpm", "jar", "jnlp", "py", "pyw",
+        "pyc", "pl", "rb", "php", "lua", "tcl",
+    ];
+    let name = name.trim().trim_end_matches(['.', ' ']);
+    match name.rsplit_once('.') {
+        Some((_, extension)) => PROGRAMS
+            .iter()
+            .any(|program| extension.eq_ignore_ascii_case(program)),
+        // No extension: on macOS and Linux an executable often has none.
+        None => true,
     }
 }
 
@@ -365,6 +413,8 @@ pub(super) fn atomic_write_blocking(bytes: &[u8], path: &Path) -> Result<(), Att
         let _ = std::fs::remove_file(&temporary);
         return Err(AttachmentError::Download);
     }
+    // Content from other people: the OS should warn before it runs.
+    twayblade_platform::downloads::mark_downloaded(path);
     Ok(())
 }
 
@@ -384,6 +434,43 @@ mod tests {
         assert_eq!(sanitize_filename("CON.txt"), "file_CON.txt");
         assert!(!sanitize_filename("evil\nname.txt").contains('\n'));
         assert!(sanitize_filename(&"🦀".repeat(100)).len() <= 180);
+    }
+    #[test]
+    fn filenames_cannot_disguise_their_type_with_invisible_characters() {
+        // U+202E would display this as "invoiceexe.pdf".
+        let name = sanitize_filename("invoice\u{202E}fdp.exe");
+        assert_eq!(name, "invoice_fdp.exe");
+        for hidden in ['\u{200B}', '\u{200E}', '\u{2066}', '\u{FEFF}', '\u{061C}'] {
+            assert!(!sanitize_filename(&format!("a{hidden}b.txt")).contains(hidden));
+        }
+        assert_eq!(sanitize_filename("Résumé 2026.pdf"), "Résumé 2026.pdf");
+    }
+    #[test]
+    fn programs_scripts_and_shortcuts_are_never_opened_directly() {
+        for name in [
+            "setup.exe",
+            "Run.BAT",
+            "invoice.pdf.js",
+            "photo.lnk",
+            "Update.command",
+            "notes.desktop",
+            "tool.jar",
+            "disk.iso",
+            "a.dmg",
+            "trailing.exe.",
+            "binary",
+        ] {
+            assert!(opens_as_program(name), "{name}");
+        }
+        for name in [
+            "report.pdf",
+            "photo.jpeg",
+            "notes.txt",
+            "song.mp3",
+            "sheet.xlsx",
+        ] {
+            assert!(!opens_as_program(name), "{name}");
+        }
     }
     #[test]
     fn image_decode_limits_reject_oversized_dimensions() {

@@ -409,6 +409,11 @@ impl MatrixApp {
                         && v.request == request
                     {
                         v.status = match result {
+                            Ok(()) if open && crate::ui::attachments::runs_code(&target) => {
+                                // The sender named the file; an image can also be a script.
+                                cx.reveal_path(&target);
+                                crate::ui::attachments::PROGRAM_SAVED.into()
+                            }
                             Ok(()) => {
                                 if open {
                                     cx.open_with_system(&target);
