@@ -3,7 +3,9 @@ name: Build binaries
 # manual run uploads them as workflow artifacts; a `v*` tag also creates a
 # draft GitHub pre-release with the same files, checksums and drafted notes.
 # Nothing becomes public until a person reviews and publishes the draft.
-# Builds are unsigned (macOS ad hoc).
+# Builds are not notarised. macOS is signed with a stable self-signed identity
+# (MACOS_SIGNING_* secrets) so Keychain approval survives updates; Windows is
+# unsigned.
 on:
   push:
     branches: [main]
@@ -80,6 +82,34 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
+      # A stable self-signed identity, so macOS sees each update as the same
+      # app and keeps the Keychain approval for the saved session. Without the
+      # secrets (forks), build.sh signs ad hoc as before.
+      - name: Import macOS signing identity
+        if: runner.os == 'macOS'
+        env:
+          SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          if [[ -z "$SIGNING_P12" || -z "$SIGNING_PASSWORD" ]]; then
+            echo "No signing identity configured; signing ad hoc."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(uuidgen)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          echo "$SIGNING_P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" \
+            -P "$SIGNING_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" \
+            $(security list-keychains -d user | tr -d '"')
+          echo "TWAYBLADE_SIGN_IDENTITY=Twayblade Release" >> "$GITHUB_ENV"
+
       - name: Build macOS app bundle
         if: runner.os == 'macOS'
         env:
@@ -87,6 +117,8 @@ jobs:
           TWAYBLADE_BUNDLE_ID: com.twayblade.desktop
         run: |
           bash macos/build.sh --release
+          codesign -dv --verbose=2 target/release/bundle/Twayblade.app 2>&1 \
+            | grep -E '^(Authority|Signature|Identifier)=' || true
           mkdir -p dist
           # ditto keeps the bundle's symlinks, metadata and signature intact.
           ditto -c -k --keepParent "target/release/bundle/Twayblade.app" "dist/twayblade-${{ matrix.name }}.zip"
