@@ -1,4 +1,4 @@
-# Swipe menu, moved-repository updates and package identifiers
+# Swipe menu and moved-repository update checks
 
 ## Built
 
@@ -8,14 +8,10 @@
   swipeable message is now ignored during a gesture over a message and for
   400 ms after it; a deliberate right-click at any other time opens the menu.
 - **Update checks follow a moved repository.** The checker refused every
-  redirect, so installed apps would stop seeing releases once the repository
-  moved to the `twayblade` organisation (GitHub answers the old API path with
-  a 301). It now follows redirects that stay on the API's own host, at most
+  redirect, so installed apps would stop seeing releases if the repository
+  were ever renamed or transferred (GitHub answers the old API path with a
+  301). It now follows redirects that stay on the API's own host, at most
   three; any other redirect is still refused.
-- **Package identifiers.** The winget package is `Twayblade.Twayblade`
-  (publisher Twayblade); it had not been submitted to winget-pkgs, so no
-  installation used the old `zerw0.Twayblade`. The AppStream developer is
-  `io.github.twayblade` / Twayblade.
 
 ## Verified
 
@@ -24,9 +20,9 @@
   without the guard. The update tests cover a same-host 301 being followed
   and a redirect to another host still being refused.
 - The swipe guard ran in a macOS debug build; the user had not yet confirmed
-  the menu no longer appears on a physical trackpad when this was written.
+  on a physical trackpad that the menu no longer appears.
 
 ## Not verified
 
-- A real GitHub 301 after the transfer (the repository has not moved yet).
+- A real GitHub 301 (the repository stays where it is).
 - Linux and Windows.

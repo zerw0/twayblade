@@ -100,7 +100,7 @@ Unrecognized installations remain `Unknown`, not proven direct downloads.
 | rpm | `sudo dnf upgrade twayblade` |
 | AUR | installed `paru` or `yay`, `-Syu`, and the owned whitelisted package name |
 | Nix profile | `nix profile upgrade twayblade` |
-| winget | `winget upgrade --id Twayblade.Twayblade --exact` |
+| winget | `winget upgrade --id zerw0.Twayblade --exact` |
 
 An AUR install without either helper exposes no invented command. NixOS and
 nix-darwin declarative installations must update their configuration's flake

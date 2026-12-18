@@ -42,7 +42,7 @@ impl Installation {
                 format!("{helper} -Syu {package}")
             }
             PackageManager::Nix => "nix profile upgrade twayblade".into(),
-            PackageManager::Winget => "winget upgrade --id Twayblade.Twayblade --exact".into(),
+            PackageManager::Winget => "winget upgrade --id zerw0.Twayblade --exact".into(),
             PackageManager::Direct | PackageManager::Unknown => return None,
         })
     }
@@ -68,7 +68,7 @@ fn from_path(path: &Path) -> Option<Installation> {
         return Some(managed(PackageManager::Homebrew, None));
     }
     let lower = path.to_ascii_lowercase();
-    if lower.contains("/microsoft/winget/packages/twayblade.twayblade_") {
+    if lower.contains("/microsoft/winget/packages/zerw0.twayblade_") {
         return Some(managed(PackageManager::Winget, None));
     }
     None
@@ -215,7 +215,7 @@ async fn detect_owned(_executable: &Path) -> Installation {
         &[
             "list",
             "--id",
-            "Twayblade.Twayblade",
+            "zerw0.Twayblade",
             "--exact",
             "--disable-interactivity",
         ],
@@ -223,7 +223,7 @@ async fn detect_owned(_executable: &Path) -> Installation {
     .await
         && output
             .split_whitespace()
-            .any(|word| word.eq_ignore_ascii_case("Twayblade.Twayblade"))
+            .any(|word| word.eq_ignore_ascii_case("zerw0.Twayblade"))
     {
         return managed(PackageManager::Winget, None);
     }
@@ -245,7 +245,7 @@ mod tests {
                 PackageManager::Homebrew,
             ),
             (
-                "C:\\Users\\fixture\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Twayblade.Twayblade_source\\twayblade.exe",
+                "C:\\Users\\fixture\\AppData\\Local\\Microsoft\\WinGet\\Packages\\zerw0.Twayblade_source\\twayblade.exe",
                 PackageManager::Winget,
             ),
         ] {
