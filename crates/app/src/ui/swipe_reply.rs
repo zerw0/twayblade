@@ -18,6 +18,9 @@ const DECIDE: f32 = 6.;
 const STALE: Duration = Duration::from_millis(350);
 /// Slide back after letting go.
 const RETURN: Duration = Duration::from_millis(180);
+/// A secondary click this soon after a gesture over a message came from the
+/// gesture (a two-finger tap with Tap to Click), not from the person.
+const CLICK_AFTER_GESTURE: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
 pub(crate) struct SwipeReply {
@@ -28,6 +31,19 @@ pub(crate) struct SwipeReply {
     returns: u64,
     /// The swipeable message under the pointer (its full-width row).
     pub(crate) hovered: Option<String>,
+    /// When the last gesture over a message moved or ended.
+    last_gesture: Option<Instant>,
+}
+
+impl SwipeReply {
+    /// Whether a secondary click now belongs to a gesture, so it must not open
+    /// the message menu.
+    pub(crate) fn absorbs_secondary_click(&self) -> bool {
+        self.tracking.is_some()
+            || self
+                .last_gesture
+                .is_some_and(|at| at.elapsed() < CLICK_AFTER_GESTURE)
+    }
 }
 
 struct Tracking {
@@ -71,6 +87,7 @@ impl MatrixApp {
             return;
         };
         let id = id.as_str();
+        self.swipe.last_gesture = Some(Instant::now());
         match event.touch_phase {
             TouchPhase::Started => {
                 self.swipe.tracking = Some(Tracking {

@@ -89,9 +89,27 @@ struct Checker {
 }
 impl Checker {
     fn new(api: &str, current: &str) -> Result<Self, UpdateError> {
+        // GitHub answers a moved repository (a transfer or rename) with a
+        // redirect on the same API host; follow only those.
+        let origin = reqwest::Url::parse(api).ok().map(|url| {
+            (
+                url.host_str().map(str::to_owned),
+                url.port_or_known_default(),
+            )
+        });
         let client = reqwest::Client::builder()
             .user_agent("Twayblade update check")
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                let url = attempt.url();
+                let same_host = origin.as_ref().is_some_and(|(host, port)| {
+                    url.host_str() == host.as_deref() && url.port_or_known_default() == *port
+                });
+                if attempt.previous().len() < 3 && same_host {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
             .https_only(!cfg!(test))
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))

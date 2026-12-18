@@ -1212,6 +1212,15 @@ impl MatrixApp {
                 row.test_support().into_any_element()
             })
             .children(row_toolbar)
+            // A two-finger swipe can also register as a two-finger tap (a
+            // secondary click); that click must not open the menu.
+            .when(swipeable, |row| {
+                row.capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if event.button == MouseButton::Right && this.swipe.absorbs_secondary_click() {
+                        cx.stop_propagation();
+                    }
+                }))
+            })
             .context_menu(self.message_menu(message, in_thread, cx))
             .into_any_element()
     }

@@ -5,7 +5,9 @@
 `platform::updates` owns a separate HTTP client with no Matrix client, account,
 credentials, cookies or authentication headers. It requests only public releases
 from `api.github.com/repos/zerw0/twayblade/releases`, using the GitHub REST API
-version `2026-03-10`. Redirects are rejected; responses have a 15-second timeout
+version `2026-03-10`. Redirects are followed only on the same API host (at most
+three, as GitHub answers for a transferred or renamed repository); any other
+redirect is rejected. Responses have a 15-second timeout
 and 4 MiB limit. Changelogs are retained as text, at most 64 KiB on a Unicode
 boundary. Nothing from a release body is logged or executed.
 
