@@ -2922,6 +2922,7 @@ fn the_message_menu_offers_actions_and_asks_before_deleting(cx: &mut TestAppCont
 
 #[gpui_kit::test]
 fn two_finger_swipe_right_replies_and_scrolls_do_not(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt;
     use gpui_kit::{ScrollDelta, ScrollEvent, TouchPhase, point};
     let (window, app) = preview_window(cx);
     let id = cx.update(|cx| {
@@ -2985,6 +2986,25 @@ fn two_finger_swipe_right_replies_and_scrolls_do_not(cx: &mut TestAppContext) {
     // A swipe right past the threshold replies on release.
     gesture(&[(0., 0.), (12., 1.), (30., 0.), (40., 0.), (0., 0.)], cx);
     assert!(replying(cx), "swiping right replies");
+    // The two-finger tap a swipe can register as must not open the menu.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(
+            gpui_kit::SharedString::from(format!("message-row-{id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .expect("secondary click after a swipe");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find_by_label("Copy Message Link").is_none(),
+            "no menu right after a swipe"
+        );
+    })
+    .expect("menu state");
 }
 
 #[gpui_kit::test]
