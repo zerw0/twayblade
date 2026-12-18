@@ -222,6 +222,30 @@ async fn preview_endpoint_and_empty_release_repository_are_supported() {
     server.await.unwrap();
 }
 #[tokio::test]
+async fn follows_a_moved_repository_on_the_same_api_host() {
+    let (listener, base) = listener().await;
+    let moved = base.replace("/releases", "/moved/releases");
+    let server = tokio::spawn({
+        let listener = listener.clone();
+        let location = format!("Location: {moved}/latest\r\n");
+        async move {
+            let first = reply(listener.clone(), "301 Moved Permanently", &location, "").await;
+            let second = reply(listener, "200 OK", "", BODY).await;
+            (first, second)
+        }
+    });
+    let found = Checker::new(&base, "1.0.0")
+        .unwrap()
+        .check(Channel::Stable, &Installation::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.version, "2.0.0");
+    let (first, second) = server.await.unwrap();
+    assert!(first.starts_with("GET /releases/latest "));
+    assert!(second.starts_with("GET /moved/releases/latest "));
+}
+#[tokio::test]
 async fn refuses_redirects_http_errors_bad_json_and_oversized_responses() {
     for (status, extra, body, error) in [
         (

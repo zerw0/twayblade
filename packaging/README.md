@@ -38,7 +38,7 @@ signs, uploads or publishes.
   pre-release of the same version). Unsigned. No MSIX: it cannot be
   installed at all without a trusted signature. WiX 6 and later need a
   decision on the Open Source Maintenance Fee EULA, so the build stays on 5.
-- `winget/`: manifest templates for `zerw0.Twayblade`. VERSION and SHA256 come
+- `winget/`: manifest templates for `Twayblade.Twayblade`. VERSION and SHA256 come
   from a published release; submitting to winget-pkgs needs the signed MSI and
   explicit authorization.
 - The Nix package (`nix/package.nix`) writes its own desktop entry; align it

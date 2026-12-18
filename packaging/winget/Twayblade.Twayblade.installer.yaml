@@ -1,5 +1,5 @@
 # Template (#54): VERSION and SHA256 come from the release's MSI and SHA256SUMS.
-PackageIdentifier: zerw0.Twayblade
+PackageIdentifier: Twayblade.Twayblade
 PackageVersion: VERSION
 MinimumOSVersion: 10.0.17763.0
 InstallerType: msi

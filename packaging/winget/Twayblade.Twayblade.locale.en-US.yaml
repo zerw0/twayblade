@@ -1,9 +1,9 @@
 # Template (#54): VERSION is filled from a published release.
-PackageIdentifier: zerw0.Twayblade
+PackageIdentifier: Twayblade.Twayblade
 PackageVersion: VERSION
 PackageLocale: en-US
-Publisher: zerw0
-PublisherUrl: https://github.com/zerw0
+Publisher: Twayblade
+PublisherUrl: https://github.com/twayblade
 PackageName: Twayblade
 PackageUrl: https://github.com/zerw0/twayblade
 License: MIT
