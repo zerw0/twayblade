@@ -7,8 +7,10 @@ use crate::{
 use futures_util::{Stream, StreamExt};
 use matrix_sdk::ruma::{RoomId, UserId, events::room::message::MessageType};
 use matrix_sdk_ui::timeline::{
-    EventSendState, MsgLikeContent, Profile, RoomExt, Timeline, TimelineDetails, TimelineFocus,
-    TimelineItem, TimelineItemContent, TimelineReadReceiptTracking, VirtualTimelineItem,
+    EventSendState, EventTimelineItem, MsgLikeContent, Profile, ReactionsByKeyBySender, RoomExt,
+    Timeline, TimelineDetails, TimelineEventShieldState, TimelineEventShieldStateCode,
+    TimelineFocus, TimelineItem, TimelineItemContent, TimelineReadReceiptTracking,
+    VirtualTimelineItem,
 };
 use std::sync::Arc;
 
@@ -98,6 +100,52 @@ pub(crate) fn membership_kind(
     })
 }
 
+/// Something the SDK can't vouch for about a message in an encrypted room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrustWarning {
+    /// Readable by the servers involved, although the room is encrypted.
+    NotEncrypted,
+    /// The sender was verified and their cryptographic identity has changed.
+    IdentityChanged,
+    /// The keys belong to someone other than the claimed sender.
+    SenderMismatch,
+    /// Sent from a device its owner hasn't verified.
+    UnverifiedDevice,
+    /// Sent from a device that is unknown or was deleted.
+    UnknownDevice,
+    /// The key came from an indirect source, such as key backup. Common and
+    /// usually harmless.
+    Unconfirmed,
+}
+
+/// People the user never verified are not reported (the SDK's lax policy), so
+/// every value is worth showing.
+fn trust_warning(state: TimelineEventShieldState) -> Option<TrustWarning> {
+    use TimelineEventShieldStateCode as Code;
+    let code = match state {
+        TimelineEventShieldState::Red { code } | TimelineEventShieldState::Grey { code } => code,
+        TimelineEventShieldState::None => return None,
+    };
+    match code {
+        Code::SentInClear => Some(TrustWarning::NotEncrypted),
+        Code::VerificationViolation => Some(TrustWarning::IdentityChanged),
+        Code::MismatchedSender => Some(TrustWarning::SenderMismatch),
+        Code::UnsignedDevice => Some(TrustWarning::UnverifiedDevice),
+        Code::UnknownDevice => Some(TrustWarning::UnknownDevice),
+        Code::AuthenticityNotGuaranteed => Some(TrustWarning::Unconfirmed),
+        Code::UnverifiedIdentity => None,
+    }
+}
+
+/// State events are never encrypted and a deleted message has nothing left to
+/// vouch for, so neither is reported.
+fn event_trust(event: &EventTimelineItem, kind: MessageKind) -> Option<TrustWarning> {
+    if matches!(kind, MessageKind::Membership | MessageKind::Redacted) {
+        return None;
+    }
+    trust_warning(event.get_shield(false))
+}
+
 #[derive(Clone, Default)]
 pub struct MessageRow {
     pub id: String,
@@ -132,6 +180,8 @@ pub struct MessageRow {
     pub poll: Option<Poll>,
     /// Set for `MessageKind::Voice`.
     pub voice: Option<Voice>,
+    /// Set when the message's encryption or sender can't be vouched for.
+    pub trust: Option<TrustWarning>,
 }
 
 /// A voice message's length and loudness outline (MSC3245).
@@ -386,6 +436,7 @@ impl Conversation {
         let (cache, _guard) = room
             .client()
             .event_cache()
+            .ok_or(ConversationError::Unavailable)?
             .thread(room.room_id(), &root)
             .await
             .map_err(|_| ConversationError::Unavailable)?;
@@ -548,9 +599,8 @@ fn reply_target(content: &MsgLikeContent) -> Option<ReplyTarget> {
         })
 }
 
-fn reactions(content: &MsgLikeContent, own_user: &UserId) -> Vec<Reaction> {
-    content
-        .reactions
+fn reactions(reactions: &ReactionsByKeyBySender, own_user: &UserId) -> Vec<Reaction> {
+    reactions
         .iter()
         .filter(|(_, senders)| !senders.is_empty())
         .map(|(key, senders)| Reaction {
@@ -673,9 +723,7 @@ fn rows<'a>(
                 reply_to: msglike
                     .and_then(|content| content.in_reply_to.as_ref())
                     .map(|reply| reply.event_id.to_string()),
-                reactions: msglike
-                    .map(|content| reactions(content, own_user))
-                    .unwrap_or_default(),
+                reactions: reactions(event.reactions(), own_user),
                 thread_replies: msglike.map_or(0, thread_reply_count),
                 thread_unread: 0,
                 read_by: event
@@ -694,6 +742,7 @@ fn rows<'a>(
                     ),
                     _ => None,
                 },
+                trust: event_trust(event, kind),
                 can_retry: matches!(
                     event.send_state(),
                     Some(EventSendState::SendingFailed { .. })
@@ -843,7 +892,7 @@ impl Account {
                 TimelineFocus::Event { target, num_context_events: 30, thread_mode: matrix_sdk_ui::timeline::TimelineEventFocusThreadMode::Automatic { hide_threaded_events: false } }
             } else { match root.as_deref() {
                 Some(root) => match matrix_sdk::ruma::EventId::parse(root) {
-                    Ok(root_event_id) => TimelineFocus::Thread { root_event_id },
+                    Ok(thread_id) => TimelineFocus::Thread { thread_id },
                     Err(_) => { snapshot.status = TimelineStatus::Unavailable; yield snapshot; return; }
                 },
                 None => TimelineFocus::Live { hide_threaded_events: true },
@@ -938,7 +987,10 @@ impl Account {
             if initial_pending { initial_page.spawn(async move { initial_timeline.paginate_backwards(30).await }); }
             let (_typing_guard, mut typing) = room.subscribe_to_typing_notifications();
             let mut room_updates = room.subscribe_to_updates();
-            let mut cache_updates = account.client.event_cache().subscribe_to_room_generic_updates();
+            let Some(event_cache) = account.client.event_cache() else {
+                snapshot.status = TimelineStatus::Unavailable; yield snapshot; return;
+            };
+            let mut cache_updates = event_cache.subscribe_to_room_generic_updates();
             let mut member_load = Box::pin(room_members(room.clone()));
             let mut member_pending = true;
             let mut attempted = std::collections::HashMap::new();
@@ -1138,13 +1190,42 @@ mod tests {
     }
 
     #[test]
+    fn trust_warnings_follow_the_sdk_and_skip_people_never_verified() {
+        use super::{TrustWarning, trust_warning};
+        use matrix_sdk_ui::timeline::{
+            TimelineEventShieldState as State, TimelineEventShieldStateCode as Code,
+        };
+        assert_eq!(trust_warning(State::None), None);
+        for (code, warning) in [
+            (Code::SentInClear, Some(TrustWarning::NotEncrypted)),
+            (
+                Code::VerificationViolation,
+                Some(TrustWarning::IdentityChanged),
+            ),
+            (Code::MismatchedSender, Some(TrustWarning::SenderMismatch)),
+            (Code::UnsignedDevice, Some(TrustWarning::UnverifiedDevice)),
+            (Code::UnknownDevice, Some(TrustWarning::UnknownDevice)),
+            (Code::UnverifiedIdentity, None),
+        ] {
+            assert_eq!(trust_warning(State::Red { code }), warning);
+        }
+        assert_eq!(
+            trust_warning(State::Grey {
+                code: Code::AuthenticityNotGuaranteed
+            }),
+            Some(TrustWarning::Unconfirmed)
+        );
+    }
+
+    #[test]
     fn sdk_reactions_count_distinct_senders_and_own_reaction_and_thread_count() {
         let mut content = MsgLikeContent::redacted();
+        let mut by_key = ReactionsByKeyBySender::default();
         for sender in [
             user_id!("@me:example.invalid"),
             user_id!("@alex:example.invalid"),
         ] {
-            content.reactions.entry("👍".into()).or_default().insert(
+            by_key.entry("👍".into()).or_default().insert(
                 sender.to_owned(),
                 ReactionInfo {
                     timestamp: MilliSecondsSinceUnixEpoch::now(),
@@ -1152,25 +1233,24 @@ mod tests {
                 },
             );
         }
-        let mapped = reactions(&content, user_id!("@me:example.invalid"));
+        let mapped = reactions(&by_key, user_id!("@me:example.invalid"));
         assert!(
             mapped.len() == 1 && mapped[0].key == "👍" && mapped[0].count == 2 && mapped[0].mine
         );
-        assert!(!reactions(&content, user_id!("@else:example.invalid"))[0].mine);
+        assert!(!reactions(&by_key, user_id!("@else:example.invalid"))[0].mine);
         assert_eq!(
             mapped[0].senders,
             ["@alex:example.invalid", "@me:example.invalid"]
         );
-        content
-            .reactions
+        by_key
             .get_mut("👍")
             .unwrap()
             .shift_remove(user_id!("@alex:example.invalid"));
-        let updated = reactions(&content, user_id!("@me:example.invalid"));
+        let updated = reactions(&by_key, user_id!("@me:example.invalid"));
         assert_eq!(updated[0].senders, ["@me:example.invalid"]);
         assert_eq!(updated[0].count, updated[0].senders.len());
-        content.reactions.get_mut("👍").unwrap().clear();
-        assert!(reactions(&content, user_id!("@me:example.invalid")).is_empty());
+        by_key.get_mut("👍").unwrap().clear();
+        assert!(reactions(&by_key, user_id!("@me:example.invalid")).is_empty());
         assert!(thread_reply_count(&content) == 0);
         content.thread_summary = Some(ThreadSummary {
             latest_event: TimelineDetails::Unavailable,

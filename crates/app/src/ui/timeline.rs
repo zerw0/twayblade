@@ -1,5 +1,6 @@
 //! Message rows and groups in every chat style.
 use super::*;
+use crate::backend::TrustWarning;
 
 /// Sticker size in the timeline, in points.
 const STICKER: f32 = 160.;
@@ -978,6 +979,38 @@ impl MatrixApp {
                     )
                 }
             }
+        }
+        if let Some(trust) = message.trust {
+            let serious = trust != TrustWarning::Unconfirmed;
+            line = line.child(
+                div()
+                    .id(SharedString::from(format!("trust-{}", message.id)))
+                    .flex_none()
+                    // Common after restoring from key backup and rarely a
+                    // problem, so it stays out of the way until asked for.
+                    .when(!serious, |view| {
+                        view.opacity(0.)
+                            .group_hover("message", |style| style.opacity(1.))
+                    })
+                    .child(
+                        Icon::new(if serious {
+                            IconName::TriangleAlert
+                        } else {
+                            IconName::Info
+                        })
+                        .size(px(13.))
+                        .text_color(if serious {
+                            palette.warning
+                        } else {
+                            cx.theme().muted_foreground
+                        }),
+                    )
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(trust_text(trust))
+                            .build(window, cx)
+                    })
+                    .test_support(),
+            );
         }
         // IRC and always-on Minimal show the time in a left column instead.
         if self.preferences.chat.style != ChatStyle::Irc && !self.time_gutter() {
@@ -2163,6 +2196,20 @@ pub(crate) fn membership_summary(run: &[crate::backend::Message], own_user: &str
     parts.join(" · ")
 }
 
+/// Why a message carries a trust mark. Also read out by screen readers.
+fn trust_text(trust: TrustWarning) -> &'static str {
+    match trust {
+        TrustWarning::NotEncrypted => "Sent without encryption",
+        TrustWarning::IdentityChanged => {
+            "You verified this person, but their identity has changed since"
+        }
+        TrustWarning::SenderMismatch => "The encryption keys don't belong to this sender",
+        TrustWarning::UnverifiedDevice => "Sent from a device its owner hasn't verified",
+        TrustWarning::UnknownDevice => "Sent from an unknown or deleted device",
+        TrustWarning::Unconfirmed => "The sender can't be confirmed on this device",
+    }
+}
+
 /// What a screen reader announces for one message: who, when, what, and its
 /// state. Uses the same text the row shows; nothing is logged.
 pub(crate) fn accessible_message(message: &crate::backend::Message, own_user: &str) -> String {
@@ -2201,6 +2248,9 @@ pub(crate) fn accessible_message(message: &crate::backend::Message, own_user: &s
     }
     if message.edited {
         label.push_str(", edited");
+    }
+    if let Some(trust) = message.trust {
+        label.push_str(&format!(". {}", trust_text(trust)));
     }
     match message.delivery {
         DeliveryState::Failed => label.push_str(", not sent"),
@@ -2390,6 +2440,13 @@ mod tests {
         assert!(
             label.starts_with("You, ") && label.ends_with("Hi, edited, not sent"),
             "{label}"
+        );
+
+        let mut unencrypted = message("@alex:test", MessageKind::Text, "Hello");
+        unencrypted.trust = Some(crate::backend::TrustWarning::NotEncrypted);
+        assert!(
+            accessible_message(&unencrypted, "@you:test")
+                .ends_with("Hello. Sent without encryption")
         );
 
         let emote = message("@alex:test", MessageKind::Emote, "waves");

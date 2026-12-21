@@ -49,9 +49,12 @@ impl Conversation {
             return Err(ImageError::Cancelled);
         }
         let source = self
-            .media_source(id)
+            .media_source_within(id, Some(super::viewer::MAX_BYTES as u64))
             .await
-            .map_err(|_| ImageError::Unavailable)?;
+            .map_err(|error| match error {
+                super::AttachmentError::Limit { .. } => ImageError::Limit,
+                _ => ImageError::Unavailable,
+            })?;
         let client = self.timeline.room().client();
         let cache = self.media_cache.load(std::sync::atomic::Ordering::Relaxed);
         let request = MediaRequestParameters {

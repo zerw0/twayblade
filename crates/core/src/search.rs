@@ -143,10 +143,6 @@ impl Account {
             if rooms.len() > 500 {
                 return Err(SearchError::ScopeLimit);
             }
-            self.client
-                .event_cache()
-                .subscribe()
-                .map_err(|_| SearchError::Unavailable)?;
             let mut plain = Vec::new();
             let mut cached = Vec::new();
             let mut limited = false;
@@ -164,6 +160,7 @@ impl Account {
                 let (cache, _guard) = self
                     .client
                     .event_cache()
+                    .ok_or(SearchError::Unavailable)?
                     .room(room.room_id())
                     .await
                     .map_err(|_| SearchError::Unavailable)?;

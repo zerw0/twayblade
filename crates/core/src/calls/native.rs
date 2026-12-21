@@ -21,6 +21,8 @@ pub const KEY_EVENT: &str = "io.element.call.encryption_keys";
 pub const EXPIRY: Duration = Duration::from_secs(120);
 pub const KEEPALIVE: Duration = Duration::from_secs(5);
 const LEAVE_DELAY: Duration = Duration::from_secs(15);
+/// The call service's reply holds one URL and one token.
+const JWT_REPLY_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Member {
@@ -110,11 +112,19 @@ pub async fn members(room: &Room) -> Result<Vec<Member>, CallError> {
                 service_url: None,
                 alias: None,
             };
-            if let Some(Focus::Livekit(focus)) = membership.foci_preferred().first()
-                && valid_service(&focus.service_url)
+            // State-event calls publish the legacy `livekit` focus, which names
+            // the JWT service. Newer clients omit the alias: it is the room ID.
+            #[allow(deprecated)]
+            if let Some(Focus::LegacyLivekit(focus)) = membership.foci_preferred().first()
+                && let Some(service) = focus.service_url.as_deref().filter(|s| valid_service(s))
             {
-                member.service_url = Some(focus.service_url.clone());
-                member.alias = Some(focus.alias.clone());
+                member.service_url = Some(service.to_owned());
+                member.alias = Some(
+                    focus
+                        .alias
+                        .clone()
+                        .unwrap_or_else(|| room.room_id().to_string()),
+                );
             }
             result.insert((member.user_id.clone(), device_id), member);
         }
@@ -135,7 +145,59 @@ pub fn valid_service(value: &str) -> bool {
             && url.fragment().is_none()
     })
 }
+/// Whether the URL names this computer or its local network by address. Another
+/// call member must not be able to point this client at those; the user's own
+/// homeserver may, for a self-hosted setup. Names that resolve to such an
+/// address are not covered.
+fn local_service(value: &str) -> bool {
+    use std::net::Ipv4Addr;
+    fn local_v4(ip: Ipv4Addr) -> bool {
+        // 100.64.0.0/10 is shared address space, used by carriers and VPNs.
+        let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || shared
+    }
+    let Ok(url) = url::Url::parse(value) else {
+        return true;
+    };
+    match url.host() {
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local")
+        }
+        Some(url::Host::Ipv4(ip)) => local_v4(ip),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.to_ipv4_mapped().is_some_and(local_v4)
+        }
+        None => true,
+    }
+}
+
+/// Reads a small JSON reply, giving up as soon as it is larger than `limit`.
+async fn bounded_body(
+    mut response: matrix_sdk::reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, CallError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| CallError::TransportFailed)?
+    {
+        if body.len() + chunk.len() > limit {
+            return Err(CallError::TransportFailed);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// An existing call's oldest membership controls the focus. Do not silently fork it.
+/// Its age is the sender's claim (`created_ts`), as in Element Call: using the
+/// server's timestamp instead would split the call after a membership refresh.
 pub fn select_focus(
     members: &[Member],
     discovered: &[String],
@@ -148,7 +210,7 @@ pub fn select_focus(
             .service_url
             .clone()
             .zip(first.alias.clone())
-            .filter(|(s, _)| valid_service(s))
+            .filter(|(s, _)| valid_service(s) && (discovered.contains(s) || !local_service(s)))
             .ok_or(CallError::NoFoci);
     }
     discovered
@@ -267,13 +329,8 @@ impl Account {
         if response.status().is_redirection() || !response.status().is_success() {
             return Err(CallError::TransportFailed);
         }
-        let value: Value = serde_json::from_slice(
-            &response
-                .bytes()
-                .await
-                .map_err(|_| CallError::TransportFailed)?,
-        )
-        .map_err(|_| CallError::TransportFailed)?;
+        let value: Value = serde_json::from_slice(&bounded_body(response, JWT_REPLY_LIMIT).await?)
+            .map_err(|_| CallError::TransportFailed)?;
         let url = value["url"]
             .as_str()
             .ok_or(CallError::TransportFailed)?
@@ -376,7 +433,7 @@ impl Signalling {
             .room
             .client()
             .send(
-                delayed_events::delayed_state_event::unstable::Request::new_raw(
+                delayed_events::delayed_state_event::msc4140::Request::new_raw(
                     self.room.room_id().to_owned(),
                     self.state_key.as_ref().to_owned(),
                     MEMBER_EVENT.into(),
@@ -402,7 +459,7 @@ impl Signalling {
             .room
             .client()
             .send(
-                delayed_events::update_delayed_event::unstable_v1::Request::new(
+                delayed_events::update_delayed_event::msc4140_v1::Request::new(
                     id.to_owned(),
                     UpdateAction::Restart,
                 ),
@@ -498,7 +555,7 @@ async fn cancel_leave(room: &Room, id: &str) -> Result<(), CallError> {
     match room
         .client()
         .send(
-            delayed_events::update_delayed_event::unstable_v1::Request::new(
+            delayed_events::update_delayed_event::msc4140_v1::Request::new(
                 id.to_owned(),
                 UpdateAction::Cancel,
             ),
@@ -613,12 +670,56 @@ mod tests {
             select_focus(&[newer.clone(), older.clone()], &fallback, "!r:example.org").unwrap(),
             ("https://oldest.test".into(), "shared".into())
         );
+        // A member can't point others at their own computer or local network.
+        for local in [
+            "https://localhost/jwt",
+            "https://LOCALHOST./jwt",
+            "https://printer.local",
+            "https://127.0.0.1:8443",
+            "https://0x7f.1",
+            "https://10.0.0.1",
+            "https://192.168.1.1",
+            "https://169.254.169.254",
+            "https://100.64.0.1",
+            "https://0.0.0.0",
+            "https://[::1]",
+            "https://[fe80::1]",
+            "https://[fd00::1]",
+            "https://[::ffff:192.168.1.1]",
+        ] {
+            let mut member = older.clone();
+            member.service_url = Some(local.into());
+            assert_eq!(
+                select_focus(&[member.clone()], &fallback, "!r:example.org"),
+                Err(CallError::NoFoci),
+                "{local}"
+            );
+            // The user's own homeserver may advertise one.
+            assert!(select_focus(&[member], &[local.into()], "!r:example.org").is_ok());
+        }
+        for public in [
+            "https://8.8.8.8",
+            "https://100.128.0.1",
+            "https://[2001:db8::1]",
+        ] {
+            assert!(!local_service(public), "{public}");
+        }
         let mut unusable = older;
         unusable.service_url = None;
         assert_eq!(
             select_focus(&[newer, unusable], &fallback, "!r:example.org"),
             Err(CallError::NoFoci)
         );
+    }
+    #[tokio::test]
+    async fn call_service_replies_are_bounded() {
+        let reply = |size: usize| {
+            matrix_sdk::reqwest::Response::from(matrix_sdk::ruma::exports::http::Response::new(
+                vec![b'x'; size],
+            ))
+        };
+        assert_eq!(bounded_body(reply(64), 64).await.unwrap().len(), 64);
+        assert!(bounded_body(reply(65), 64).await.is_err());
     }
     #[test]
     fn membership_has_bounded_sdk_expiry_and_empty_room_call_id() {

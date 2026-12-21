@@ -128,8 +128,10 @@ impl Account {
     /// call for a room starts tracking it, so its preview may only appear on
     /// a later call.
     pub async fn room_previews(&self, rooms: &[String]) -> Vec<RoomPreview> {
-        let latest = self.client.latest_events().await;
         let mut previews = Vec::new();
+        let Some(latest) = self.client.latest_events().await else {
+            return previews;
+        };
         for id in rooms {
             let Some(room) = room(self, id) else {
                 continue;

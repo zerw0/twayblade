@@ -10,8 +10,8 @@ publish = false
 license = "MIT"
 
 [workspace.dependencies]
-matrix-sdk = { version = "=0.19.1", features = ["bundled-sqlite"] }
-matrix-sdk-ui = "=0.19.1"
+matrix-sdk = { version = "=0.20.1", features = ["bundled-sqlite"] }
+matrix-sdk-ui = "=0.20.1"
 async-stream = "0.3"
 futures-util = "0.3"
 thiserror = "2"

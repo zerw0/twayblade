@@ -11,6 +11,7 @@ use twayblade_core::{
 use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
 pub(super) use twayblade_core::conversation::{
     Attachment, DeliveryState, MessageKind, MessageRow as Message, Reaction, ReplyTarget,
+    TrustWarning,
 };
 use twayblade_core::conversation::{ConversationError, TimelineStatus};
 pub(super) use twayblade_core::room_state::{Member, MemberRole, MembersState};

@@ -98,8 +98,7 @@ pub(super) async fn timeline(
     // SDK futures are large. Box each stage at the call boundary so nesting
     // tracing/preparation does not overflow the normal test/worker stack.
     let client = room.client();
-    let cache = client.event_cache();
-    cache.subscribe().map_err(OpenError::cache)?;
+    let cache = client.event_cache().ok_or(OpenError::Failed)?;
     let (_cache, _cache_drop) = step(
         tracing::info_span!(
             "event_cache_for_room",

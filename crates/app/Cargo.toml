@@ -31,6 +31,8 @@ tracing = "0.1"
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "bmp"] }
 
 [dev-dependencies]
+# The parser behind GPUI Kit's text view, to test what messages turn into.
+markdown = "=1.0.0"
 matrix-sdk.workspace = true
 
 [lints]

@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 8192;
 /// Total decoded budget for animations (all frames together).
 const MAX_DECODED: u64 = 96 * 1024 * 1024;
