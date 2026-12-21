@@ -98,7 +98,7 @@ jobs:
       # Already formatted, linted and tested by develop's run of this commit.
       TESTED: ${{ needs.changes.outputs.tested == 'true' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.CODE == 'true'
       - name: Install Linux build dependencies
         if: env.CODE == 'true' && runner.os == 'Linux'
@@ -119,10 +119,17 @@ jobs:
           echo "CXX=clang++-21" >> "$GITHUB_ENV"
       - name: Install Rust
         if: env.CODE == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: '1.99.0'
           components: rustfmt, clippy
+      # Checked against a pinned SHA-256; the Rust build would download the same
+      # archive without checking it.
+      - name: Fetch libwebrtc
+        if: env.CODE == 'true'
+        shell: bash
+        run: |
+          "$(command -v python || command -v python3)" scripts/fetch-webrtc.py
       - name: Tested by develop
         if: env.TESTED == 'true'
         run: echo "Formatted, linted and tested by develop's run of this commit."
@@ -146,6 +153,7 @@ jobs:
           python3 scripts/test_homebrew_cask.py
           python3 scripts/test_aur_pkgbuild.py
           python3 scripts/test_check_release_version.py
+          python3 scripts/test_fetch_webrtc.py
       # The app binary itself only on main (and pull requests into it);
       # develop and feature branches stop at the tests.
       - name: Build native desktop

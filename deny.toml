@@ -1,0 +1,19 @@
+# cargo-deny configuration, run by .github/workflows/advisories.yml.
+[graph]
+all-features = true
+
+[advisories]
+# Vulnerabilities always fail. "Unmaintained" notices fail only for crates this
+# workspace depends on directly; the rest arrive through GPUI, LiveKit and the
+# Matrix SDK and can only be replaced there.
+unmaintained = "workspace"
+yanked = "warn"
+ignore = [
+    # chrono is no longer maintained. No vulnerability is known; it only formats
+    # times here. Replace it when GPUI and the Matrix SDK move on.
+    "RUSTSEC-2026-0543",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

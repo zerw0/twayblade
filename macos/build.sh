@@ -11,6 +11,7 @@ apple_developer_dir="$("${apple_env[@]}" /usr/bin/xcode-select -p)"
 apple_env+=("DEVELOPER_DIR=$apple_developer_dir")
 run=false
 preview=false
+compile=true
 profile=debug
 build=(python3 scripts/cargo-pruned build --locked -p twayblade)
 app_args=()
@@ -19,13 +20,15 @@ for arg in "$@"; do
         --run) run=true ;;
         # Optimised build for everyday use; debug builds are for development.
         --release) profile=release ;;
+        # Package the binary already in target/ (CI signs in a separate job).
+        --no-build) compile=false ;;
         --preview|--preview-*) preview=true; app_args+=("$arg") ;;
         *) app_args+=("$arg") ;;
     esac
     if [[ "$arg" == --capture ]]; then build+=(--features capture); fi
 done
 if [[ "$profile" == release ]]; then build+=(--release); fi
-"${build[@]}"
+if [[ "$compile" == true ]]; then "${build[@]}"; fi
 app="$repo_root/target/$profile/bundle/Twayblade.app"
 mkdir -p "$app/Contents/MacOS"
 cp "target/$profile/twayblade" "$app/Contents/MacOS/"
@@ -72,7 +75,14 @@ if [[ -z "$identity" ]]; then
     printf 'Signing ad hoc: macOS will ask for Keychain access after each build.\n' >&2
     printf 'Run macos/create-dev-certificate.sh once to stop that.\n' >&2
 fi
-"${apple_env[@]}" /usr/bin/codesign --force --deep --sign "$identity" "$app"
+sign=(--force --deep --sign "$identity")
+# The hardened runtime refuses injected libraries and debuggers, which could
+# otherwise read the session through this app's Keychain approval. Debug builds
+# go without it so they can be debugged.
+if [[ "$profile" == release ]]; then
+    sign+=(--options runtime --entitlements macos/entitlements.plist)
+fi
+"${apple_env[@]}" /usr/bin/codesign "${sign[@]}" "$app"
 printf 'Built %s\n' "$app"
 if [[ "$run" == true ]]; then
     # Bash 3.2 (macOS /bin/bash) treats an empty array as unset under `set -u`.
