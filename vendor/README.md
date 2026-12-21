@@ -28,7 +28,7 @@ Remove the patch when GPUI Kit offers a menu text size option.
 Source: crates.io gpui-pre-macos 0.3.12 (Zed's `gpui_macos`, Apache-2.0;
 upstream notice kept). Cargo patches keep the locked version.
 
-The only change is in `src/window.rs` `a11y_init` (marked "Twayblade
+This change is in `src/window.rs` `a11y_init` (marked "Twayblade
 patch"): the AccessKit adapter subclasses GPUI's own view
 (`SubclassingAdapter::new(native_view)`) instead of the window's content
 view (`for_window`). GPUI's view is a subview of the content view and the
@@ -38,6 +38,16 @@ focus, although each node's `AXFocused` was right (#166).
 
 Remove the patch when upstream GPUI attaches the adapter to its view
 (https://github.com/zed-industries/zed/issues/66691).
+
+# GPUI macOS window button position patch
+
+Another change in the same crate, in `src/window.rs` where the traffic light
+buttons are placed (marked "Twayblade:"): the title bar container keeps the
+height of the classic 14 pt buttons, and the buttons are centred in it at
+whatever size AppKit draws them (larger with a toolbar on macOS 26). Upstream
+derives the height from the drawn button and pins the buttons to the top.
+
+Remove the patch when upstream GPUI centres the buttons itself.
 
 # GPUI macOS stale pasted screenshot patch
 
