@@ -25,6 +25,7 @@ gpui_kit::actions!(
         ZoomIn,
         ZoomOut,
         FitImage,
+        ToggleImageFullScreen,
         SaveImage,
         CopyImage,
         OpenImage,
@@ -57,6 +58,8 @@ pub(crate) struct Viewer {
     pub cancel: tokio::sync::watch::Sender<bool>,
     pub status: String,
     pub previous_pending: bool,
+    /// The viewer put the window in full screen, so closing it leaves again.
+    pub full_screen: bool,
 }
 fn failure(error: ImageError) -> &'static str {
     match error {
@@ -192,6 +195,7 @@ impl MatrixApp {
                 String::new()
             },
             previous_pending: false,
+            full_screen: false,
         });
         self.load_viewer(window, cx);
     }
@@ -200,6 +204,9 @@ impl MatrixApp {
             return;
         };
         viewer.cancel.send_replace(true);
+        if viewer.full_screen && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
         self.viewer_request = self.viewer_request.wrapping_add(1);
         viewer.request = self.viewer_request;
         viewer.cancel = tokio::sync::watch::channel(false).0;
@@ -345,6 +352,17 @@ impl MatrixApp {
             v.pan = point(px(0.), px(0.));
             cx.notify();
         }
+    }
+    /// Full screen for the image: the window enters the macOS full-screen
+    /// space (or the platform's equivalent), and leaves it when the viewer
+    /// closes if the viewer entered it.
+    pub fn toggle_viewer_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(v) = &mut self.viewer else {
+            return;
+        };
+        v.full_screen = !window.is_fullscreen();
+        window.toggle_fullscreen();
+        cx.notify();
     }
     pub fn copy_viewer(&mut self, cx: &mut Context<Self>) {
         if let Some(v) = &mut self.viewer
@@ -561,6 +579,7 @@ impl MatrixApp {
                     ),
             ),
         };
+        let full_screen = window.is_fullscreen();
         let button = |id, label, icon| {
             Button::new(id)
                 .ghost()
@@ -655,13 +674,10 @@ impl MatrixApp {
                             ),
                     )
                     .child(
-                        button(
-                            "viewer-fit",
-                            "Fit to Window  ⌘0",
-                            assets::IconName::Maximize,
-                        )
-                        .disabled(!ready)
-                        .on_click(cx.listener(|this, _, _, cx| this.fit_viewer(cx))),
+                        button("viewer-fit", "Fit to Window  ⌘0", assets::IconName::Shrink)
+                            // Already fitted: nothing to undo.
+                            .disabled(!ready || (v.zoom == 1. && v.pan == point(px(0.), px(0.))))
+                            .on_click(cx.listener(|this, _, _, cx| this.fit_viewer(cx))),
                     )
                     .child(
                         button("viewer-zoom-in", "Zoom in  ⌘+", assets::IconName::ZoomIn)
@@ -669,6 +685,24 @@ impl MatrixApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.zoom_viewer(1.25, window, cx)
                             })),
+                    )
+                    .child(
+                        button(
+                            "viewer-full-screen",
+                            if full_screen {
+                                "Exit Full Screen  ⌃⌘F"
+                            } else {
+                                "Full Screen  ⌃⌘F"
+                            },
+                            if full_screen {
+                                assets::IconName::Minimize
+                            } else {
+                                assets::IconName::Maximize
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_viewer_full_screen(window, cx)
+                        })),
                     )
                     .child(
                         button("viewer-close", "Close image  Escape", assets::IconName::X)
@@ -750,6 +784,9 @@ impl MatrixApp {
                 cx.listener(|this, _: &ZoomOut, window, cx| this.zoom_viewer(0.8, window, cx)),
             )
             .on_action(cx.listener(|this, _: &FitImage, _, cx| this.fit_viewer(cx)))
+            .on_action(cx.listener(|this, _: &ToggleImageFullScreen, window, cx| {
+                this.toggle_viewer_full_screen(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &SaveImage, window, cx| this.save_viewer(false, window, cx)),
             )

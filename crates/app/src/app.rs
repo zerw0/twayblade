@@ -3364,6 +3364,7 @@ impl MatrixApp {
             cancel: tokio::sync::watch::channel(false).0,
             status: String::new(),
             previous_pending: false,
+            full_screen: false,
         });
         self.load_viewer(window, cx);
     }
