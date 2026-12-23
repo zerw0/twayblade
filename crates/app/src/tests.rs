@@ -1441,6 +1441,34 @@ fn escape_in_the_search_field_ends_message_search(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn escape_closes_the_search_panel_with_or_without_a_query(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt;
+    let (window, app) = preview_window(cx);
+    for query in ["", "crit"] {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("title-search").click("input-state", cx);
+            if !query.is_empty() {
+                window.input(query, cx);
+            }
+            window.render_frame(cx);
+            assert!(window.find("spotlight").visible());
+            window.key_down("escape", false, cx);
+            window.render_frame(cx);
+        })
+        .expect("escape from the search field");
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!app.read(cx).spotlight_open, "query {query:?}");
+            assert!(app.read(cx).search.read(cx).value().is_empty());
+            assert!(window.try_find("spotlight").is_none(), "query {query:?}");
+        })
+        .expect("panel closed");
+    }
+}
+
+#[gpui_kit::test]
 fn search_panel_shows_recent_conversations_and_opens_a_match(cx: &mut TestAppContext) {
     use gpui_kit::test::TestEventExt;
     let (window, app) = preview_window(cx);

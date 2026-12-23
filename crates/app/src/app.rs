@@ -652,8 +652,12 @@ impl MatrixApp {
                         this.spotlight_open = true;
                         this.spotlight_selected = 0;
                     }
+                    // Typing opens the panel. Escape clears the field after
+                    // closing it, and that change must not reopen it.
                     InputEvent::Change => {
-                        this.spotlight_open = true;
+                        if this.search.read(cx).focus_handle(cx).is_focused(window) {
+                            this.spotlight_open = true;
+                        }
                         this.spotlight_selected = 0;
                     }
                     InputEvent::Blur => {
