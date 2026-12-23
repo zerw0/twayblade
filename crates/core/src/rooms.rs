@@ -20,6 +20,11 @@ pub struct RoomSummary {
     pub topic: Option<String>,
     /// Only `true` once the SDK has confirmed `m.room.encryption`.
     pub encrypted: bool,
+    /// Only `true` once the SDK has confirmed the room has no
+    /// `m.room.encryption`. Both are `false` while the state is unknown (for
+    /// example before sliding sync delivers it): anything that would reveal
+    /// message content to the server must check this, not `!encrypted`.
+    pub unencrypted: bool,
     pub direct: bool,
     pub partner: Option<String>,
     pub presence: Option<crate::presence::Presence>,
@@ -107,6 +112,10 @@ fn summary(room: Room) -> RoomSummary {
         is_space: room.is_space(),
         topic: room.topic().filter(|topic| !topic.trim().is_empty()),
         encrypted: room.encryption_state().is_encrypted(),
+        unencrypted: matches!(
+            room.encryption_state(),
+            matrix_sdk::EncryptionState::NotEncrypted
+        ),
         direct: room.direct_targets_length() > 0,
         partner: {
             let targets = room.direct_targets();

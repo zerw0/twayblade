@@ -34,13 +34,16 @@ impl MatrixApp {
         if !chat.link_previews {
             return false;
         }
-        let encrypted = self
+        // Fail closed: a room whose encryption is not yet known (or that is
+        // missing from the list) counts as encrypted, so its links are not
+        // sent to the homeserver before the state arrives.
+        let unencrypted = self
             .snapshot
             .rooms
             .iter()
             .find(|room| room.id == self.snapshot.selected_room)
-            .is_none_or(|room| room.encrypted);
-        !encrypted || chat.link_previews_encrypted
+            .is_some_and(|room| room.unencrypted);
+        unencrypted || chat.link_previews_encrypted
     }
 
     /// Asks for previews of links in the newest messages that have none yet.

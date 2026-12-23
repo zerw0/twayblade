@@ -1545,6 +1545,42 @@ fn consecutive_message_groups_keep_six_pixel_spacing_after_content_updates(
 }
 
 #[gpui_kit::test]
+fn link_previews_wait_for_confirmed_unencrypted_rooms(cx: &mut TestAppContext) {
+    // A preview sends the link to the homeserver, so a room whose encryption
+    // state is still unknown must be treated as encrypted.
+    let (_, app) = preview_window(cx);
+    let allowed = |cx: &mut TestAppContext, encrypted: bool, unencrypted: bool, opt_in: bool| {
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                let selected = app.snapshot.selected_room.clone();
+                let room = app
+                    .snapshot
+                    .rooms
+                    .iter_mut()
+                    .find(|room| room.id == selected)
+                    .expect("selected sample room");
+                room.encrypted = encrypted;
+                room.unencrypted = unencrypted;
+                app.preferences.chat.link_previews = true;
+                app.preferences.chat.link_previews_encrypted = opt_in;
+                app.link_previews_allowed()
+            })
+        })
+    };
+    assert!(!allowed(cx, false, false, false), "unknown state");
+    assert!(!allowed(cx, true, false, false), "encrypted");
+    assert!(allowed(cx, false, true, false), "confirmed unencrypted");
+    assert!(allowed(cx, true, false, true), "encrypted with opt-in");
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.preferences.chat.link_previews_encrypted = false;
+            app.snapshot.selected_room = "missing-room".into();
+            assert!(!app.link_previews_allowed(), "room not in the list");
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn unencrypted_warning_wraps_inside_details_panel(cx: &mut TestAppContext) {
     let (window, app) = preview_window(cx);
     cx.update(|cx| {

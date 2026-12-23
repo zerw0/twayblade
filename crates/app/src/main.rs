@@ -360,7 +360,7 @@ fn main() {
                     if args.iter().any(|arg| arg == "--preview-thread") { view.open_thread("sample-0".into(), window, cx); }
                     if args.iter().any(|arg| arg == "--preview-details") {
                         view.details_open = true;
-                        if !model::showcase() && let Some(room) = view.snapshot.rooms.iter_mut().find(|room| room.id == view.snapshot.selected_room) { room.encrypted = false; }
+                        if !model::showcase() && let Some(room) = view.snapshot.rooms.iter_mut().find(|room| room.id == view.snapshot.selected_room) { room.encrypted = false; room.unencrypted = true; }
                     }
                     if model::showcase() {
                         // Screenshots carry no preview notes; the README says the data is sample data.

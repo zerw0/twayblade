@@ -4,6 +4,7 @@ use zeroize::Zeroizing;
 #[cfg(target_os = "linux")]
 mod accent;
 pub mod diagnostics;
+pub mod downloads;
 pub mod media_devices;
 mod motion;
 pub mod network;

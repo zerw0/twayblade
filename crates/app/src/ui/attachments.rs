@@ -36,6 +36,18 @@ fn pasted_image(format: ImageFormat, bytes: &[u8]) -> (String, Vec<u8>) {
     }
 }
 
+/// Shown instead of opening a saved program, script or shortcut.
+pub(crate) const PROGRAM_SAVED: &str =
+    "Saved. This kind of file can run programs, so open it from its folder if you trust it.";
+
+/// Whether the saved file (by the name it was saved under, which the person
+/// may have changed) would run code when opened.
+pub(crate) fn runs_code(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_none_or(twayblade_core::conversation::opens_as_program)
+}
+
 #[cfg(test)]
 mod pasted_image_tests {
     use super::{ImageFormat, pasted_image};
@@ -334,8 +346,12 @@ impl MatrixApp {
                                     // save needs saying.
                                     if !open {
                                         crate::ui::toast("Attachment saved", window, cx);
-                                    }
-                                    if open {
+                                    } else if runs_code(&destination) {
+                                        // A sender chooses the name and content: never
+                                        // launch a program or script from a chat.
+                                        cx.reveal_path(&destination);
+                                        crate::ui::toast(PROGRAM_SAVED, window, cx);
+                                    } else {
                                         cx.open_with_system(&destination);
                                     }
                                 }
