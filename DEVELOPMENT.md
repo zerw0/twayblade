@@ -16,7 +16,9 @@ cd twayblade
 git switch -c feature/my-feature origin/develop
 ```
 
-The repository is private. Follow [AGENTS.md](AGENTS.md): use one branch per
+The repository is public: anything pushed or written in a pull request can be
+read by anyone. Report vulnerabilities as [SECURITY.md](SECURITY.md) describes.
+Follow [AGENTS.md](AGENTS.md): use one branch per
 feature, based on `develop` and merged back into it, and a separate worktree for
 concurrent work. `develop` reaches `main` in release pull requests; only `main`
 builds binaries. Keep Cargo.lock committed;
@@ -24,7 +26,9 @@ use `--locked`. The first GPUI build downloads and compiles many dependencies.
 GPUI Kit is pinned to 0.9.1 with its matching GPUI snapshot. Cargo.lock also pins
 the compatible Taffy/unicode-properties versions needed by Kit's test features.
 Native calls also build the pinned LiveKit Rust bindings and download their
-libwebrtc prebuilt. Its build/license and the headless encrypted-media fixture
+libwebrtc prebuilt. The build doesn't verify that download. To use a copy checked
+against a pinned SHA-256, as CI does, run `python3 scripts/fetch-webrtc.py` first
+and set the `LK_CUSTOM_WEBRTC` value it prints. Its build/license and the headless encrypted-media fixture
 are documented in [CALLS.md](docs/architecture/CALLS.md). Physical call media on
 macOS needs a later operator check; Linux/Windows call acceptance remains pending. Nix is optional and has a separate section below.
 
@@ -49,6 +53,10 @@ bash macos/build.sh --run
 # Optimised build for everyday use (output in target/release/bundle):
 bash macos/build.sh --release --run
 ```
+
+Release bundles use the hardened runtime, so a debugger can't attach to them and
+injected libraries are refused; use a debug build for that. Anything new that needs
+an entitlement goes in `macos/entitlements.plist`.
 
 Debug builds keep their own credentials and their own data and settings folder
 (`Twayblade Development`, e.g. `~/Library/Application Support/Twayblade.Twayblade-Development`

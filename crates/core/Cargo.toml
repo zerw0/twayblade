@@ -8,12 +8,12 @@ license.workspace = true
 
 [dependencies]
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-mime = "=0.3.17"
+mime = "=0.3.18"
 mime_guess = "=2.0.5"
 imbl = "=7.0.2"
 matrix-sdk = { workspace = true, features = ["markdown", "experimental-send-custom-to-device"] }
 matrix-sdk-ui.workspace = true
-ruma-html = "=0.9.0"
+ruma-html = "=0.10.0"
 tracing = "0.1"
 async-stream.workspace = true
 futures-util.workspace = true

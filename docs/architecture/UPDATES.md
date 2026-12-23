@@ -68,6 +68,9 @@ installers are:
 Trust: the checksum comes from the same release as the installer. It detects
 a corrupt or truncated download, not a compromised release or account. The
 signed-manifest design below remains the target once a release key exists.
+Releases also carry a GitHub build attestation, which does prove that a file came
+from this repository's workflow, but only for people who check it with
+`gh attestation verify` ([SECURITY.md](../../SECURITY.md)); the app doesn't.
 
 ## Release versions
 

@@ -411,6 +411,7 @@ pub(super) fn preview(home: bool, count: usize) -> Snapshot {
                 excerpt: "A single Rust interface for every desktop.".into(),
             });
             message.reply_to = Some("$sample-0:preview.invalid".into());
+            message.trust = Some(crate::backend::TrustWarning::NotEncrypted);
             message.kind = MessageKind::Notice;
             message.edited = true;
         }
@@ -1021,6 +1022,7 @@ pub(super) fn group_signature(messages: &[Message], range: std::ops::Range<usize
         std::mem::discriminant(&message.kind).hash(&mut hasher);
         std::mem::discriminant(&message.delivery).hash(&mut hasher);
         message.edited.hash(&mut hasher);
+        message.trust.hash(&mut hasher);
         message.new_messages.hash(&mut hasher);
         message.thread_replies.hash(&mut hasher);
         message.thread_unread.hash(&mut hasher);
@@ -1352,6 +1354,35 @@ fn raw_text(nodes: &[twayblade_core::rich_text::RichNode], out: &mut String) {
     }
 }
 
+/// The text of a code span or block. Code is the one place where message text
+/// reaches Markdown unescaped, so it may hold no line ending the parser knows
+/// and the callers don't: a bare carriage return would end the code early and
+/// turn the rest into live Markdown.
+fn code_text(nodes: &[twayblade_core::rich_text::RichNode]) -> String {
+    let mut code = String::new();
+    raw_text(nodes, &mut code);
+    code.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// A table splits its cells at every unescaped `|`, even inside code spans and
+/// link targets, which would leave the rest of either as live Markdown.
+fn table_cell(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut escaped = false;
+    for ch in markdown.chars() {
+        if ch == '|' && !escaped {
+            out.push('\\');
+        }
+        escaped = ch == '\\' && !escaped;
+        out.push(ch);
+    }
+    // A trailing escape would take the cell's own closing `|`.
+    if escaped {
+        out.push('\\');
+    }
+    out
+}
+
 /// The shortest backtick run longer than any run inside `text`.
 fn fence(text: &str, minimum: usize) -> String {
     let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
@@ -1393,9 +1424,7 @@ fn rich_inline_in(nodes: &[twayblade_core::rich_text::RichNode], in_link: bool) 
                         out.push_str(&format!("~~{inner}~~"))
                     }
                     SpanKind::Code => {
-                        let mut code = String::new();
-                        raw_text(children, &mut code);
-                        let code = code.replace('\n', " ");
+                        let code = code_text(children).replace('\n', " ");
                         if !code.is_empty() {
                             let ticks = fence(&code, 1);
                             let pad = if code.starts_with('`') || code.ends_with('`') {
@@ -1480,8 +1509,7 @@ fn rich_blocks(nodes: &[twayblade_core::rich_text::RichNode], out: &mut Vec<Stri
                 }
             }
             BlockKind::Code { language } => {
-                let mut code = String::new();
-                raw_text(children, &mut code);
+                let code = code_text(children);
                 let code = code.trim_end_matches('\n');
                 let ticks = fence(code, 3);
                 let language: String = language
@@ -1561,7 +1589,7 @@ fn collect_rows(nodes: &[twayblade_core::rich_text::RichNode], rows: &mut Vec<Ve
                             RichNode::Block {
                                 kind: BlockKind::TableCell { .. },
                                 children,
-                            } => Some(rich_inline(children).trim().to_owned()),
+                            } => Some(table_cell(rich_inline(children).trim())),
                             _ => None,
                         })
                         .collect(),
@@ -1622,6 +1650,90 @@ mod rich_markdown_tests {
         );
         // Spoilers stay hidden.
         assert!(!render("<span data-mx-spoiler>secret</span>").contains("secret"));
+    }
+
+    /// Depth of the tree the text view would build, failing on any formatting
+    /// that only the message's own text could have produced.
+    fn parsed_depth(html: &str) -> usize {
+        fn visit(node: &markdown::mdast::Node) -> usize {
+            use markdown::mdast::Node;
+            assert!(
+                !matches!(
+                    node,
+                    Node::Strong(_) | Node::Image(_) | Node::Heading(_) | Node::Html(_)
+                ),
+                "message text became formatting: {node:?}"
+            );
+            if let Node::Link(link) = node {
+                assert!(
+                    link.url.starts_with("https://real.example/"),
+                    "{}",
+                    link.url
+                );
+            }
+            1 + node
+                .children()
+                .map_or(0, |all| all.iter().map(visit).max().unwrap_or(0))
+        }
+        let tree = markdown::to_mdast(&render(html), &markdown::ParseOptions::gfm()).unwrap();
+        visit(&tree)
+    }
+
+    #[test]
+    fn code_cannot_escape_into_live_markdown() {
+        let live = "**bold** [bank](https://evil.example) ![i](https://evil.example/i)";
+        for ending in [
+            "&#13;",
+            "&#13;&#13;",
+            "&#13;&#10;&#13;&#10;",
+            "\n\n",
+            "<br><br>",
+        ] {
+            for (open, close) in [
+                ("<code>", "</code>"),
+                ("<pre><code>", "</code></pre>"),
+                ("<ul><li><code>", "</code></li></ul>"),
+                ("<blockquote><pre><code>", "</code></pre></blockquote>"),
+                ("<ul><li><pre><code>", "</code></pre></li></ul>"),
+                ("<h1><code>", "</code></h1>"),
+            ] {
+                // The heading is the message's own; look inside it only.
+                if open.starts_with("<h1>") {
+                    let text = render(&format!("{open}a{ending}{live}{close}"));
+                    assert_eq!(text.lines().count(), 1, "{text}");
+                    continue;
+                }
+                let html =
+                    format!("{open}a{ending}{live}{ending}# title{ending}```{ending}{live}{close}");
+                assert!(parsed_depth(&html) < 10, "{html}");
+            }
+            // Deep nesting in text must not become a deep tree.
+            let deep = "&gt;".repeat(200);
+            let html = format!("<code>a{ending}{deep} x</code>");
+            assert!(parsed_depth(&html) < 10);
+            let html = format!("<pre><code>a{ending}{deep} x</code></pre>");
+            assert!(parsed_depth(&html) < 10);
+        }
+    }
+
+    #[test]
+    fn table_cells_keep_pipes_inside_code_and_links() {
+        let table = |cell: &str| {
+            format!(
+                "<table><tr><th>{cell}</th><th>b</th></tr><tr><td>{cell}</td><td>d</td></tr></table>"
+            )
+        };
+        for cell in [
+            "<code>a|**bold**|![i](https://evil.example/i)|</code>",
+            r"<code>a\|**bold**\|</code>",
+            r"<code>a\\|**bold**\\|</code>",
+            r"<code>a\</code>",
+            "<a href='https://real.example/a|**bold**|b'>x</a>",
+            "plain | **not bold** |",
+        ] {
+            assert!(parsed_depth(&table(cell)) < 10, "{cell}");
+        }
+        assert!(render(&table("<code>a|b</code>")).contains(r"`a\|b`"));
     }
 }
 

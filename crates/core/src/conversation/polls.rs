@@ -86,7 +86,7 @@ pub(crate) fn project(state: &PollState, sender: &UserId, own: &UserId) -> Poll 
         .map(|answer| count(&answer.id))
         .max()
         .unwrap_or(0);
-    let mut voters: Vec<&String> = results.votes.values().flatten().collect();
+    let mut voters: Vec<_> = results.votes.values().flatten().collect();
     voters.sort();
     voters.dedup();
     Poll {

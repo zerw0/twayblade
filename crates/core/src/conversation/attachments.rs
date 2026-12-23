@@ -26,6 +26,19 @@ pub enum AttachmentError {
     Unavailable,
 }
 
+/// Hours of speech at the bitrates clients use for voice messages.
+const MAX_VOICE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn check_declared_size(
+    size: Option<matrix_sdk::ruma::UInt>,
+    maximum: Option<u64>,
+) -> Result<(), AttachmentError> {
+    match (size.map(u64::from), maximum) {
+        (Some(size), Some(maximum)) if size > maximum => Err(AttachmentError::Limit { maximum }),
+        _ => Ok(()),
+    }
+}
+
 pub struct AttachmentDraft {
     pub filename: String,
     pub size: u64,
@@ -217,6 +230,16 @@ impl Conversation {
         Ok(())
     }
     pub(super) async fn media_source(&self, id: &str) -> Result<MediaSource, AttachmentError> {
+        self.media_source_within(id, None).await
+    }
+    /// The media's source, unless the sender already says it is larger than
+    /// `maximum`. The SDK downloads media whole, so check before asking for it;
+    /// a sender who understates the size is only caught after the download.
+    pub(super) async fn media_source_within(
+        &self,
+        id: &str,
+        maximum: Option<u64>,
+    ) -> Result<MediaSource, AttachmentError> {
         let items = self.timeline.items().await;
         let event = items
             .iter()
@@ -226,19 +249,23 @@ impl Conversation {
         if let matrix_sdk_ui::timeline::TimelineItemContent::MsgLike(content) = event.content()
             && let matrix_sdk_ui::timeline::MsgLikeKind::Sticker(sticker) = &content.kind
         {
-            return Ok(sticker.content().source.clone().into());
+            let sticker = sticker.content();
+            check_declared_size(sticker.info.size, maximum)?;
+            return Ok(sticker.source.clone().into());
         }
         let message = event
             .content()
             .as_message()
             .ok_or(AttachmentError::Unavailable)?;
-        match message.msgtype() {
-            MessageType::Image(content) => Ok(content.source.clone()),
-            MessageType::File(content) => Ok(content.source.clone()),
-            MessageType::Audio(content) => Ok(content.source.clone()),
-            MessageType::Video(content) => Ok(content.source.clone()),
-            _ => Err(AttachmentError::Unavailable),
-        }
+        let (source, size) = match message.msgtype() {
+            MessageType::Image(c) => (&c.source, c.info.as_ref().and_then(|i| i.size)),
+            MessageType::File(c) => (&c.source, c.info.as_ref().and_then(|i| i.size)),
+            MessageType::Audio(c) => (&c.source, c.info.as_ref().and_then(|i| i.size)),
+            MessageType::Video(c) => (&c.source, c.info.as_ref().and_then(|i| i.size)),
+            _ => return Err(AttachmentError::Unavailable),
+        };
+        check_declared_size(size, maximum)?;
+        Ok(source.clone())
     }
     pub async fn attachment_thumbnail(&self, id: &str) -> Result<Arc<Vec<u8>>, AttachmentError> {
         let (_cancel, cancel) = tokio::sync::watch::channel(false);
@@ -250,7 +277,7 @@ impl Conversation {
 
     /// A voice message's audio, decrypted in memory (#184).
     pub async fn voice_audio(&self, id: &str) -> Result<Vec<u8>, AttachmentError> {
-        let source = self.media_source(id).await?;
+        let source = self.media_source_within(id, Some(MAX_VOICE_BYTES)).await?;
         self.timeline
             .room()
             .client()
