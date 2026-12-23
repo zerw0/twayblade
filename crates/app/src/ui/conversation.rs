@@ -242,7 +242,10 @@ impl MatrixApp {
                     .size(px(28.))
                     .icon(IconName::PanelRight)
                     .accessibility_label("Room info")
-                    .tooltip("Room Info  ⌥⌘I")
+                    .tooltip(crate::shortcuts::hint(
+                        "Room Info",
+                        crate::shortcuts::ShortcutAction::ToggleDetails,
+                    ))
                     .selected(details_shown)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_details(window, cx))),
             );

@@ -580,7 +580,9 @@ impl MatrixApp {
             ),
         };
         let full_screen = window.is_fullscreen();
-        let button = |id, label, icon| {
+        // The tooltip adds the shortcut as this platform writes it; the
+        // accessible name stays the plain label.
+        let button = |id, label: &'static str, action, icon| {
             Button::new(id)
                 .ghost()
                 .size(px(24.))
@@ -588,7 +590,7 @@ impl MatrixApp {
                 .h(px(28.))
                 .icon(icon)
                 .accessibility_label(label)
-                .tooltip(label)
+                .tooltip(crate::shortcuts::hint(label, action))
         };
         let time = chrono::DateTime::from_timestamp_millis(entry.timestamp_ms)
             .map(|d| {
@@ -629,7 +631,8 @@ impl MatrixApp {
                     .child(
                         button(
                             "viewer-previous",
-                            "Previous image  ←",
+                            "Previous Image",
+                            crate::shortcuts::ShortcutAction::PreviousImage,
                             assets::IconName::ChevronLeft,
                         )
                         .disabled(v.index == 0 && (self.preview || self.pagination_exhausted))
@@ -648,7 +651,8 @@ impl MatrixApp {
                     .child(
                         button(
                             "viewer-next",
-                            "Next image  →",
+                            "Next Image",
+                            crate::shortcuts::ShortcutAction::NextImage,
                             assets::IconName::ChevronRight,
                         )
                         .disabled(v.index + 1 == v.entries.len())
@@ -665,35 +669,49 @@ impl MatrixApp {
                             .child(format!("{} · {time}", entry.display_name)),
                     )
                     .child(
-                        button("viewer-zoom-out", "Zoom out  ⌘−", assets::IconName::ZoomOut)
-                            .disabled(!ready)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.zoom_viewer(0.8, window, cx)
-                                }),
-                            ),
+                        button(
+                            "viewer-zoom-out",
+                            "Zoom Out",
+                            crate::shortcuts::ShortcutAction::ZoomOut,
+                            assets::IconName::ZoomOut,
+                        )
+                        .disabled(!ready)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.zoom_viewer(0.8, window, cx)),
+                        ),
                     )
                     .child(
-                        button("viewer-fit", "Fit to Window  ⌘0", assets::IconName::Shrink)
-                            // Already fitted: nothing to undo.
-                            .disabled(!ready || (v.zoom == 1. && v.pan == point(px(0.), px(0.))))
-                            .on_click(cx.listener(|this, _, _, cx| this.fit_viewer(cx))),
+                        button(
+                            "viewer-fit",
+                            "Fit to Window",
+                            crate::shortcuts::ShortcutAction::FitImage,
+                            assets::IconName::Shrink,
+                        )
+                        // Already fitted: nothing to undo.
+                        .disabled(!ready || (v.zoom == 1. && v.pan == point(px(0.), px(0.))))
+                        .on_click(cx.listener(|this, _, _, cx| this.fit_viewer(cx))),
                     )
                     .child(
-                        button("viewer-zoom-in", "Zoom in  ⌘+", assets::IconName::ZoomIn)
-                            .disabled(!ready)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.zoom_viewer(1.25, window, cx)
-                            })),
+                        button(
+                            "viewer-zoom-in",
+                            "Zoom In",
+                            crate::shortcuts::ShortcutAction::ZoomIn,
+                            assets::IconName::ZoomIn,
+                        )
+                        .disabled(!ready)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.zoom_viewer(1.25, window, cx)),
+                        ),
                     )
                     .child(
                         button(
                             "viewer-full-screen",
                             if full_screen {
-                                "Exit Full Screen  ⌃⌘F"
+                                "Exit Full Screen"
                             } else {
-                                "Full Screen  ⌃⌘F"
+                                "Full Screen"
                             },
+                            crate::shortcuts::ShortcutAction::ToggleImageFullScreen,
                             if full_screen {
                                 assets::IconName::Minimize
                             } else {
@@ -705,10 +723,13 @@ impl MatrixApp {
                         })),
                     )
                     .child(
-                        button("viewer-close", "Close image  Escape", assets::IconName::X)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.close_viewer(window, cx)),
-                            ),
+                        button(
+                            "viewer-close",
+                            "Close Image",
+                            crate::shortcuts::ShortcutAction::CloseViewer,
+                            assets::IconName::X,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.close_viewer(window, cx))),
                     ),
             )
             .child(canvas.test_support())
@@ -724,7 +745,10 @@ impl MatrixApp {
                             .ghost()
                             .small()
                             .label("Save…")
-                            .tooltip("Save Image…  ⌘S")
+                            .tooltip(crate::shortcuts::hint(
+                                "Save Image…",
+                                crate::shortcuts::ShortcutAction::SaveImage,
+                            ))
                             .disabled(!saveable)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_viewer(false, window, cx)
@@ -735,7 +759,10 @@ impl MatrixApp {
                             .ghost()
                             .small()
                             .label("Copy Image")
-                            .tooltip("Copy Image  ⌘C")
+                            .tooltip(crate::shortcuts::hint(
+                                "Copy Image",
+                                crate::shortcuts::ShortcutAction::CopyImage,
+                            ))
                             .disabled(!ready)
                             .on_click(cx.listener(|this, _, _, cx| this.copy_viewer(cx))),
                     )
@@ -744,7 +771,10 @@ impl MatrixApp {
                             .ghost()
                             .small()
                             .label("Open in Default App")
-                            .tooltip("Save a copy, then open in the default app  ⌘O")
+                            .tooltip(crate::shortcuts::hint(
+                                "Save a copy, then open in the default app",
+                                crate::shortcuts::ShortcutAction::OpenImage,
+                            ))
                             .disabled(!saveable)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_viewer(true, window, cx)
