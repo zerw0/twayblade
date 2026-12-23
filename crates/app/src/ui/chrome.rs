@@ -1328,7 +1328,10 @@ impl MatrixApp {
                                 .size(px(26.))
                                 .icon(IconName::Plus)
                                 .accessibility_label("Create a room")
-                                .tooltip("Create Room…  ⇧⌘N")
+                                .tooltip(crate::shortcuts::hint(
+                                    "Create Room…",
+                                    crate::shortcuts::ShortcutAction::NewRoom,
+                                ))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_management(
                                         crate::ui::spaces::ManageKind::Create,
@@ -1345,7 +1348,10 @@ impl MatrixApp {
                                 .rounded(px(7.))
                                 .icon(IconName::SquarePen)
                                 .accessibility_label("Start a direct message")
-                                .tooltip("New Direct Message…  ⌘N")
+                                .tooltip(crate::shortcuts::hint(
+                                    "New Direct Message…",
+                                    crate::shortcuts::ShortcutAction::NewDirectMessage,
+                                ))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_management(
                                         crate::ui::spaces::ManageKind::Dm,
@@ -1383,23 +1389,27 @@ impl MatrixApp {
                 // Back and Forward, as in Safari and Finder; Settings ›
                 // Appearance can hide them (⌘[ and ⌘] still work).
                 let arrows = self.preferences.appearance.navigation_arrows;
-                let arrow =
-                    |id: &'static str, icon: IconName, label: &'static str, enabled: bool| {
-                        Button::new(id)
-                            .toolbar_control()
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(icon).size(px(16.)))
-                            .accessibility_label(label)
-                            .tooltip(label)
-                            .disabled(!enabled)
-                    };
+                let arrow = |id: &'static str,
+                             icon: IconName,
+                             label: &'static str,
+                             action,
+                             enabled: bool| {
+                    Button::new(id)
+                        .toolbar_control()
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(icon).size(px(16.)))
+                        .accessibility_label(label)
+                        .tooltip(crate::shortcuts::hint(label, action))
+                        .disabled(!enabled)
+                };
                 h_flex().flex_1().min_w_0().gap(px(2.)).when(arrows, |bar| {
                     bar.child(
                         arrow(
                             "nav-back",
                             IconName::ChevronLeft,
-                            "Back  ⌘[",
+                            "Back",
+                            crate::shortcuts::ShortcutAction::NavigateBack,
                             self.can_navigate(true),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1410,7 +1420,8 @@ impl MatrixApp {
                         arrow(
                             "nav-forward",
                             IconName::ChevronRight,
-                            "Forward  ⌘]",
+                            "Forward",
+                            crate::shortcuts::ShortcutAction::NavigateForward,
                             self.can_navigate(false),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1439,7 +1450,7 @@ impl MatrixApp {
                                     .border_color(cx.theme().border)
                                     .text_size(px(10.5))
                                     .text_color(muted)
-                                    .child("⌘K"),
+                                    .child(crate::shortcuts::chord("cmd-k", "ctrl-k")),
                             ),
                     ),
             )
@@ -1486,7 +1497,10 @@ impl MatrixApp {
                             .size(px(26.))
                             .icon(IconName::Settings)
                             .accessibility_label("Settings")
-                            .tooltip("Settings  ⌘,")
+                            .tooltip(crate::shortcuts::hint(
+                                "Settings",
+                                crate::shortcuts::ShortcutAction::OpenSettings,
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_settings(crate::ui::settings::Section::Appearance, cx)
                             })),

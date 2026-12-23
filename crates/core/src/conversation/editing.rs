@@ -36,6 +36,16 @@ pub(super) fn editable(event: &EventTimelineItem) -> bool {
         })
 }
 
+/// Our own sent message of any kind (text, media, file, voice, sticker, poll):
+/// what Delete may redact. Wider than `editable`, which is text only.
+pub(super) fn deletable(event: &EventTimelineItem) -> bool {
+    event.is_own()
+        && event.event_id().is_some()
+        && matches!(event.send_state(), None | Some(EventSendState::Sent { .. }))
+        && event.content().as_msglike().is_some()
+        && !event.content().is_redacted()
+}
+
 fn replacement(original: &MessageType, body: String) -> Result<MessageType, EditError> {
     // Compare the source before composing: re-saving imported HTML unchanged must
     // not strip its formatting or create an unnecessary replacement event.
@@ -109,13 +119,14 @@ impl Conversation {
             .map_err(|_| EditError::Failed)
     }
 
-    /// Deletes (redacts) our own message, as an edit emptied of all text does.
+    /// Deletes (redacts) our own message of any kind, as an edit emptied of
+    /// all text does for text.
     pub async fn delete(&self, event_id: &str) -> Result<(), EditError> {
         let items = self.timeline.items().await;
         let event = items
             .iter()
             .filter_map(|i| i.as_event())
-            .find(|e| e.event_id().is_some_and(|id| id.as_str() == event_id) && editable(e))
+            .find(|e| e.event_id().is_some_and(|id| id.as_str() == event_id) && deletable(e))
             .ok_or(EditError::NotEditable)?;
         self.timeline
             .redact(&event.identifier(), None)

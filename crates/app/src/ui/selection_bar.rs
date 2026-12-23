@@ -8,6 +8,7 @@
 //! menu.
 use super::*;
 use crate::composer_format::{self, Format};
+use crate::shortcuts::ShortcutAction;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::TextareaState;
 
@@ -16,23 +17,48 @@ pub(crate) struct SelectionBar {
     _observe: Subscription,
 }
 
-const ITEMS: [(Format, Lucide, &str, &str); 7] = [
-    (Format::Bold, Lucide::Bold, "Bold", "Bold  ⌘B"),
-    (Format::Italic, Lucide::Italic, "Italic", "Italic  ⌘I"),
-    (Format::Code, Lucide::Code, "Code", "Code  ⌘E"),
-    (Format::Link, Lucide::Link, "Link", "Link  ⇧⌘L"),
-    (Format::Quote, Lucide::TextQuote, "Quote", "Quote  ⇧⌘>"),
+const ITEMS: [(Format, Lucide, &str, ShortcutAction); 7] = [
+    (
+        Format::Bold,
+        Lucide::Bold,
+        "Bold",
+        ShortcutAction::FormatBold,
+    ),
+    (
+        Format::Italic,
+        Lucide::Italic,
+        "Italic",
+        ShortcutAction::FormatItalic,
+    ),
+    (
+        Format::Code,
+        Lucide::Code,
+        "Code",
+        ShortcutAction::FormatCode,
+    ),
+    (
+        Format::Link,
+        Lucide::Link,
+        "Link",
+        ShortcutAction::FormatLink,
+    ),
+    (
+        Format::Quote,
+        Lucide::TextQuote,
+        "Quote",
+        ShortcutAction::FormatQuote,
+    ),
     (
         Format::BulletList,
         Lucide::List,
         "Bulleted list",
-        "Bulleted List",
+        ShortcutAction::FormatBulletList,
     ),
     (
         Format::NumberedList,
         Lucide::ListOrdered,
         "Numbered list",
-        "Numbered List",
+        ShortcutAction::FormatNumberedList,
     ),
 ];
 
@@ -87,7 +113,8 @@ impl Render for SelectionBar {
             .bg(cx.theme().popover)
             .text_color(cx.theme().popover_foreground)
             .shadow_md();
-        for (index, (format, icon, label, tooltip)) in ITEMS.into_iter().enumerate() {
+        for (index, (format, icon, label, action)) in ITEMS.into_iter().enumerate() {
+            let tooltip = SharedString::from(crate::shortcuts::hint(label, action));
             if index == 5 {
                 bar = bar.child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(cx.theme().border));
             }
@@ -106,7 +133,8 @@ impl Render for SelectionBar {
                     .hover(|item| item.bg(cx.theme().secondary))
                     .active(|item| item.bg(cx.theme().secondary_active))
                     .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
+                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                            .build(window, cx)
                     })
                     .child(Icon::new(icon).size(px(15.)))
                     // Mouse down, not click: the composer must not lose focus.

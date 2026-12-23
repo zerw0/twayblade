@@ -844,19 +844,37 @@ impl MatrixApp {
                 let room = room.clone();
                 body = body
                     .child("You will stop receiving messages from this conversation. You can rejoin a public room later; private rooms need a new invitation.")
+                    // Cancel beside the destructive button, as in Sign Out.
                     .child(
-                        Button::new("leave-room-confirm")
-                            .danger()
-                            .icon(gpui_kit::assets::IconName::LogOut)
-                            .label("Leave")
-                            .disabled(self.preview || page.busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.run_space_action(
-                                    SpaceAction::LeaveRoom(room.clone()),
-                                    window,
-                                    cx,
-                                );
-                            })),
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("leave-room-cancel")
+                                    .ghost()
+                                    .label("Cancel")
+                                    .disabled(page.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.management = None;
+                                        this.restore_focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("leave-room-confirm")
+                                    .danger()
+                                    .icon(gpui_kit::assets::IconName::LogOut)
+                                    .label("Leave")
+                                    .disabled(self.preview || page.busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.run_space_action(
+                                            SpaceAction::LeaveRoom(room.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
                     );
             }
             ManageKind::SignOut => {

@@ -161,6 +161,8 @@ pub struct MessageRow {
     pub edited: bool,
     /// SDK edit capability, restricted to sent text/notice/emote events.
     pub editable: bool,
+    /// Our own sent message of any kind, which Delete may redact.
+    pub deletable: bool,
     pub delivery: DeliveryState,
     pub reply: Option<ReplyTarget>,
     /// Event ID of the message this one replies to, for jumping to it.
@@ -718,6 +720,7 @@ fn rows<'a>(
                     .as_message()
                     .is_some_and(|message| message.is_edited()),
                 editable: editing::editable(event),
+                deletable: editing::deletable(event),
                 kind,
                 attachment,
                 delivery: delivery(event.send_state()),

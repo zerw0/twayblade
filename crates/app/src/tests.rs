@@ -1441,6 +1441,34 @@ fn escape_in_the_search_field_ends_message_search(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn escape_closes_the_search_panel_with_or_without_a_query(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt;
+    let (window, app) = preview_window(cx);
+    for query in ["", "crit"] {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("title-search").click("input-state", cx);
+            if !query.is_empty() {
+                window.input(query, cx);
+            }
+            window.render_frame(cx);
+            assert!(window.find("spotlight").visible());
+            window.key_down("escape", false, cx);
+            window.render_frame(cx);
+        })
+        .expect("escape from the search field");
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!app.read(cx).spotlight_open, "query {query:?}");
+            assert!(app.read(cx).search.read(cx).value().is_empty());
+            assert!(window.try_find("spotlight").is_none(), "query {query:?}");
+        })
+        .expect("panel closed");
+    }
+}
+
+#[gpui_kit::test]
 fn search_panel_shows_recent_conversations_and_opens_a_match(cx: &mut TestAppContext) {
     use gpui_kit::test::TestEventExt;
     let (window, app) = preview_window(cx);
@@ -2953,6 +2981,111 @@ fn the_message_menu_offers_actions_and_asks_before_deleting(cx: &mut TestAppCont
         let app = app.read(cx);
         assert!(app.edit_session.as_ref().is_some_and(|s| s.confirm_delete));
         assert_eq!(app.composer.read(cx).value().to_string(), "");
+    });
+}
+
+#[gpui_kit::test]
+fn your_pictures_can_be_deleted_after_a_dialog(cx: &mut TestAppContext) {
+    use gpui_kit::test::{TestEventExt, TestQueryExt};
+    let (window, app) = preview_window(cx);
+    let (id, event) = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let user = app.snapshot.user_id.clone();
+            let message = app
+                .snapshot
+                .messages
+                .iter_mut()
+                .find(|m| m.kind == crate::backend::MessageKind::Image && m.attachment.is_some())
+                .expect("a picture");
+            message.sender = user;
+            // No caption or quote: the picture stands bare, without a bubble.
+            message.body.clear();
+            message.reply = None;
+            message.editable = false;
+            message.deletable = true;
+            message.event_id = Some("$picture".into());
+            cx.notify();
+            (message.id.clone(), "$picture".to_owned())
+        })
+    });
+    let click_label = |label: &'static str, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let point = window.find_by_label(label).bounds().center();
+            window.pointer_move(point, None, cx);
+            window.pointer_down(point, gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(point, gpui_kit::MouseButton::Left, cx);
+        })
+        .expect(label);
+        cx.run_until_parked();
+    };
+    // In the bubble style the hover bar sits beside the picture, clear of the
+    // picture and the Save and Open buttons over its corner.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.hovered_message = Some(id.clone());
+            cx.notify();
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let bar = window
+            .find(gpui_kit::SharedString::from(format!(
+                "message-toolbar-{id}"
+            )))
+            .bounds();
+        let picture = window
+            .find(gpui_kit::SharedString::from(format!("image-{id}")))
+            .bounds();
+        let overlap = bar.intersect(&picture).size;
+        assert!(
+            overlap.width <= px(0.) || overlap.height <= px(0.),
+            "hover bar {bar:?} covers the picture {picture:?}"
+        );
+    })
+    .expect("hover bar beside the picture");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(
+            gpui_kit::SharedString::from(format!("message-row-{id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .expect("right click");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find_by_label("Delete…").visible());
+        // The attachment's own Save and Open are in the menu too.
+        assert!(window.find_by_label("Save…").visible());
+        assert!(window.find_by_label("Open…").visible());
+        // A picture has no text to edit.
+        assert!(window.try_find_by_label("Edit").is_none());
+    })
+    .expect("menu");
+    click_label("Delete…", cx);
+    // A dialog asks, since there is no text to empty in the composer.
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(app.edit_session.is_none());
+        assert!(
+            app.snapshot
+                .messages
+                .iter()
+                .any(|m| m.event_id.as_deref() == Some(event.as_str()))
+        );
+    });
+    click_label("Delete", cx);
+    cx.update(|cx| {
+        assert!(
+            !app.read(cx)
+                .snapshot
+                .messages
+                .iter()
+                .any(|m| m.event_id.as_deref() == Some(event.as_str())),
+            "deleted after confirming"
+        );
     });
 }
 
@@ -6057,4 +6190,58 @@ fn chat_settings_say_when_the_homeserver_refuses_link_previews(cx: &mut TestAppC
         assert!(window.find("link-previews-refused").visible());
     })
     .expect("note after a refusal");
+}
+
+/// Ending a poll asks in the same window dialog as deleting a message, not a
+/// system alert, and Cancel leaves it open.
+#[gpui_kit::test]
+fn ending_a_poll_asks_in_a_dialog(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt;
+    let (window, app) = preview_window(cx);
+    let open = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let own = app.snapshot.user_id.clone();
+            crate::ui::polls::sample_polls(&mut app.snapshot.messages, &own);
+            let len = app.snapshot.messages.len();
+            // Only a sent poll can be ended.
+            app.snapshot.messages[len - 2].event_id = Some("$poll".into());
+            cx.notify();
+            app.snapshot.messages[len - 2].id.clone()
+        })
+    });
+    let press = |point: gpui_kit::Point<gpui_kit::Pixels>,
+                 window: &mut gpui_kit::Window,
+                 cx: &mut gpui_kit::App| {
+        window.pointer_move(point, None, cx);
+        window.pointer_down(point, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(point, gpui_kit::MouseButton::Left, cx);
+    };
+    // The preview disables the poll's buttons, so ask as End Poll does.
+    cx.update_window(window, |_, window, cx| {
+        let open = open.clone();
+        app.update(cx, |app, cx| app.confirm_end_poll(open, window, cx));
+    })
+    .expect("End Poll");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        use gpui_kit::component::WindowExt as _;
+        assert!(window.has_active_dialog(cx), "a window dialog asks");
+        // The dialog's own Cancel (a failed sample message has one too).
+        let point = window.find("cancel").bounds().center();
+        press(point, window, cx);
+    })
+    .expect("dialog");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        use gpui_kit::component::WindowExt as _;
+        assert!(!window.has_active_dialog(cx));
+        assert!(
+            window
+                .find(gpui_kit::SharedString::from(format!("poll-end-{open}")))
+                .visible()
+        );
+    })
+    .expect("after Cancel");
 }

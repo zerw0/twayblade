@@ -97,6 +97,11 @@ impl Backend {
     pub(crate) fn delete_edited(&self) -> Result<(), ServiceError> {
         self.edit_operation(None, Operation::Delete)
     }
+    /// Delete… on a message that cannot be edited (a picture, file, voice
+    /// message or sticker): redact it directly.
+    pub(crate) fn delete_message(&self, event_id: String) -> Result<(), ServiceError> {
+        self.edit_operation(Some(event_id), Operation::Delete)
+    }
     fn edit_operation(
         &self,
         event: Option<String>,
@@ -171,6 +176,11 @@ mod tests {
         assert!(backend.begin_edit("$missing:example.org".into()).is_err());
         assert!(backend.save_edit("private draft".into()).is_err());
         assert!(backend.delete_edited().is_err());
+        assert!(
+            backend
+                .delete_message("$missing:example.org".into())
+                .is_err()
+        );
         assert!(backend.snapshot().editing.is_none());
         assert_eq!(backend.snapshot().revision, 0);
     }

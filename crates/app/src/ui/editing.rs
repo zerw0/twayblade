@@ -133,6 +133,46 @@ impl MatrixApp {
         }
     }
 
+    /// Delete… on a picture, file, voice message or sticker. There is no text
+    /// to empty in the composer, so a dialog asks instead.
+    pub(crate) fn request_delete_message(
+        &mut self,
+        event_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::ui::confirm_destructive(
+            "Delete this message for everyone?",
+            "It will be removed for everyone in the conversation.",
+            "Delete",
+            move |this, _, cx| this.delete_message(event_id.clone(), cx),
+            window,
+            cx,
+        );
+    }
+
+    fn delete_message(&mut self, event_id: String, cx: &mut Context<Self>) {
+        if self.preview {
+            // Sample data has no backend: drop the message from the preview.
+            self.snapshot
+                .messages
+                .retain(|m| m.event_id.as_deref() != Some(event_id.as_str()));
+            self.groups = crate::model::grouped(&self.snapshot.messages);
+            self.scroller
+                .update(cx, |s, cx| s.reset(self.groups.len(), cx));
+            cx.notify();
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        match backend.delete_message(event_id.clone()) {
+            Ok(()) => self.deleting_message = Some(event_id),
+            Err(error) => self.status = error.to_string(),
+        }
+        cx.notify();
+    }
+
     fn ask_to_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &mut self.edit_session else {
             return;
@@ -241,6 +281,12 @@ impl MatrixApp {
         }
         if self.preview {
             return;
+        }
+        if self.deleting_message.is_some() && !self.snapshot.edit_saving {
+            self.deleting_message = None;
+            if let Some(error) = &self.snapshot.edit_error {
+                self.status = error.clone();
+            }
         }
         let Some((event_id, in_thread, loaded, saving)) = self
             .edit_session

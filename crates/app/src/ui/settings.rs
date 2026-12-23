@@ -1216,7 +1216,14 @@ impl MatrixApp {
                             format!("{}%", appearance.scale),
                             appearance.scale > 85,
                             appearance.scale < 150,
-                            "⌘− / ⌘+ / ⌘0",
+                            {
+                                use crate::shortcuts::{ShortcutAction as S, keys};
+                                [S::DecreaseScale, S::IncreaseScale, S::ResetScale]
+                                    .into_iter()
+                                    .filter_map(keys)
+                                    .collect::<Vec<_>>()
+                                    .join(" / ")
+                            },
                             cx,
                             |this, delta, window, cx| this.change_scale(delta * 5, window, cx),
                         ),
@@ -2523,7 +2530,7 @@ fn stepper(
     value: String,
     can_decrease: bool,
     can_increase: bool,
-    hint: &'static str,
+    hint: impl Into<SharedString>,
     cx: &mut Context<MatrixApp>,
     on_step: impl Fn(&mut MatrixApp, i16, &mut Window, &mut Context<MatrixApp>) + Clone + 'static,
 ) -> Div {
@@ -2535,7 +2542,7 @@ fn stepper(
             div()
                 .text_size(px(11.))
                 .text_color(cx.theme().muted_foreground)
-                .child(hint),
+                .child(hint.into()),
         )
         .child(
             h_flex()

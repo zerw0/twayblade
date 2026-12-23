@@ -122,6 +122,7 @@ pub enum ShortcutAction {
     ZoomIn,
     ZoomOut,
     FitImage,
+    ToggleImageFullScreen,
     SaveImage,
     CopyImage,
     OpenImage,
@@ -169,6 +170,7 @@ impl ShortcutAction {
             Self::ZoomIn => KeyBinding::new(keys, ZoomIn, context),
             Self::ZoomOut => KeyBinding::new(keys, ZoomOut, context),
             Self::FitImage => KeyBinding::new(keys, FitImage, context),
+            Self::ToggleImageFullScreen => KeyBinding::new(keys, ToggleImageFullScreen, context),
             Self::SaveImage => KeyBinding::new(keys, SaveImage, context),
             Self::CopyImage => KeyBinding::new(keys, CopyImage, context),
             Self::OpenImage => KeyBinding::new(keys, OpenImage, context),
@@ -585,6 +587,16 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         area: Area::Viewer,
+        label: "Full screen image",
+        keys: KeyChord {
+            mac: "ctrl-cmd-f",
+            other: "f11",
+        },
+        action: Some(ShortcutAction::ToggleImageFullScreen),
+        context: Some("ImageViewer"),
+    },
+    Shortcut {
+        area: Area::Viewer,
         label: "Save image",
         keys: KeyChord {
             mac: "cmd-s",
@@ -832,18 +844,31 @@ pub fn bindings_for(platform: Platform) -> Vec<KeyBinding> {
 }
 /// `label` followed by its keys for this platform, for tooltips.
 pub fn hint(label: &str, action: ShortcutAction) -> String {
-    let platform = Platform::current();
-    match SHORTCUTS.iter().find(|s| s.action == Some(action)) {
-        Some(s) => {
-            let parts = s.keys.parts(platform);
-            let keys = if platform == Platform::MacOS {
-                parts.concat()
-            } else {
-                parts.join("+")
-            };
-            format!("{label}  {keys}")
-        }
+    match keys(action) {
+        Some(keys) => format!("{label}  {keys}"),
         None => label.to_owned(),
+    }
+}
+
+/// The first chord bound to `action`, as this platform writes it.
+pub fn keys(action: ShortcutAction) -> Option<String> {
+    SHORTCUTS
+        .iter()
+        .find(|s| s.action == Some(action))
+        .map(|s| chord_text(s.keys, Platform::current()))
+}
+
+/// A chord as this platform writes it: `⇧⌘N` on macOS, `Ctrl+Shift+N` elsewhere.
+pub fn chord(mac: &'static str, other: &'static str) -> String {
+    chord_text(KeyChord { mac, other }, Platform::current())
+}
+
+fn chord_text(keys: KeyChord, platform: Platform) -> String {
+    let parts = keys.parts(platform);
+    if platform == Platform::MacOS {
+        parts.concat()
+    } else {
+        parts.join("+")
     }
 }
 pub fn list() -> Vec<ShortcutEntry> {
@@ -864,6 +889,17 @@ pub fn list_for(platform: Platform) -> Vec<ShortcutEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Tooltips name keys the way each platform does, not always as on a Mac.
+    #[test]
+    fn tooltip_chords_follow_the_platform() {
+        let keys = KeyChord {
+            mac: "cmd-shift-n",
+            other: "ctrl-shift-n",
+        };
+        assert_eq!(chord_text(keys, Platform::MacOS), "⇧⌘N");
+        assert_eq!(chord_text(keys, Platform::Linux), "Ctrl+Shift+N");
+        assert_eq!(chord_text(keys, Platform::Windows), "Ctrl+Shift+N");
+    }
     #[test]
     fn registry_parses_without_conflicts_on_every_platform() {
         for platform in [Platform::MacOS, Platform::Linux, Platform::Windows] {
