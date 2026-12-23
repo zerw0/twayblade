@@ -55,6 +55,54 @@ impl Run {
 }
 
 impl MatrixApp {
+    /// Marks our messages that appear while still sending, in the same room
+    /// or thread as before, as just sent, so they rise in once. The mark
+    /// clears after the motion, so a row rebuilt later (scrolled out of the
+    /// list and back) does not replay it.
+    pub(crate) fn note_sent_messages(
+        &mut self,
+        next: &crate::backend::Snapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let own = next.user_id.as_str();
+        let fresh = |before: &[crate::backend::Message], after: &[crate::backend::Message]| {
+            after
+                .iter()
+                .filter(|m| m.sender == own && m.delivery == DeliveryState::Queued)
+                .filter(|m| before.iter().all(|old| old.id != m.id))
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut sent = Vec::new();
+        if next.selected_room == self.snapshot.selected_room
+            && next.account_instance == self.snapshot.account_instance
+            && !self.snapshot.messages.is_empty()
+        {
+            sent.extend(fresh(&self.snapshot.messages, &next.messages));
+        }
+        if let (Some(old), Some(new)) = (&self.thread, &next.thread)
+            && old.room == new.room
+            && old.root.event_id.as_deref() == Some(new.root.as_str())
+        {
+            sent.extend(fresh(&old.messages, &new.messages));
+        }
+        if sent.is_empty() {
+            return;
+        }
+        self.sent_motion.extend(sent.iter().cloned());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::ui::motion::ENTER + std::time::Duration::from_millis(50))
+                .await;
+            let _ = this.update(cx, |this, _| {
+                for id in &sent {
+                    this.sent_motion.remove(id);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn message_body(
         &self,
         message: &crate::backend::Message,
@@ -83,14 +131,18 @@ impl MatrixApp {
             && message.reply.is_none()
             && message.attachment.is_some();
         let surface = bubbles && !bare_image;
-        let on_bubble = if outgoing {
+        // Only an outgoing bubble has the accent fill. A bare picture's upload
+        // status sits on the window background, where the accent's foreground
+        // would be unreadable.
+        let on_accent = outgoing && surface;
+        let on_bubble = if on_accent {
             cx.theme().primary_foreground
         } else {
             cx.theme().foreground
         };
         // Secondary text on a bubble is tinted from its own foreground, so it
         // stays readable on the accent fill as well as the neutral one.
-        let on_bubble_muted = if outgoing {
+        let on_bubble_muted = if on_accent {
             on_bubble.opacity(0.78)
         } else {
             cx.theme().muted_foreground
@@ -834,12 +886,19 @@ impl MatrixApp {
             .gap(px(4.))
             .when(outgoing, |line| line.flex_row_reverse());
         // Not on the server yet (queued, uploading or failed): dimmed until sent.
-        line = line.child(
-            div()
-                .min_w_0()
-                .opacity(delivery_opacity(message.delivery))
-                .child(bubble),
-        );
+        // A message just sent from here rises in from the composer, once.
+        let rest = delivery_opacity(message.delivery);
+        let body = div().min_w_0().child(bubble);
+        line = line.child(if self.sent_motion.contains(&message.id) {
+            crate::ui::motion::send_in(
+                body,
+                SharedString::from(format!("sent-{}", message.id)),
+                rest,
+                self.snapshot.reduce_motion,
+            )
+        } else {
+            body.opacity(rest).into_any_element()
+        });
         // `focus` keys the button's focus handle, which `ui::focus` looks up.
         let action = |id: String,
                       focus: String,
@@ -965,9 +1024,11 @@ impl MatrixApp {
                 .child(toolbar)
                 .test_support();
             // Beside a bubble the bar shares its top edge; on a text row it is
-            // centred on the first line.
+            // centred on the first line. A bare picture in the bubble style
+            // counts as a bubble: over its corner the bar would cover the
+            // picture's own Save and Open buttons.
             let gap = px(TOOLBAR_GAP);
-            match (surface, outgoing) {
+            match (bubbles, outgoing) {
                 (true, false) => line = line.child(zone.top_0().left(relative(1.)).pl(gap)),
                 (true, true) => line = line.child(zone.top_0().right(relative(1.)).pr(gap)),
                 (false, _) => {
@@ -1323,6 +1384,7 @@ impl MatrixApp {
         let id = message.id.clone();
         let event_id = message.event_id.clone();
         let editable = message.editable;
+        let deletable = message.deletable || editable;
         let readable = !message.body.is_empty()
             && matches!(
                 message.kind,
@@ -1436,23 +1498,30 @@ impl MatrixApp {
                     },
                 ));
             }
-            if editable && let Some(event_id) = event_id.clone() {
-                let (edit_view, edit_event) = (weak.clone(), event_id.clone());
-                let (delete_view, delete_event) = (weak.clone(), event_id);
-                menu = menu
-                    .separator()
-                    .item(PopupMenuItem::new("Edit").on_click(move |_, window, cx| {
+            if deletable && let Some(event_id) = event_id.clone() {
+                menu = menu.separator();
+                if editable {
+                    let (edit_view, edit_event) = (weak.clone(), event_id.clone());
+                    menu = menu.item(PopupMenuItem::new("Edit").on_click(move |_, window, cx| {
                         let _ = edit_view.update(cx, |this, cx| {
                             this.start_edit(edit_event.clone(), in_thread, window, cx)
                         });
-                    }))
-                    .item(
-                        PopupMenuItem::new("Delete…").on_click(move |_, window, cx| {
-                            let _ = delete_view.update(cx, |this, cx| {
+                    }));
+                }
+                let (delete_view, delete_event) = (weak.clone(), event_id);
+                menu = menu.item(
+                    PopupMenuItem::new("Delete…").on_click(move |_, window, cx| {
+                        let _ = delete_view.update(cx, |this, cx| {
+                            // Text is deleted by emptying it in the composer; other
+                            // messages have nothing to empty, so a dialog asks.
+                            if editable {
                                 this.request_delete(delete_event.clone(), in_thread, window, cx)
-                            });
-                        }),
-                    );
+                            } else {
+                                this.request_delete_message(delete_event.clone(), window, cx)
+                            }
+                        });
+                    }),
+                );
             }
             menu
         }

@@ -122,6 +122,7 @@ pub enum ShortcutAction {
     ZoomIn,
     ZoomOut,
     FitImage,
+    ToggleImageFullScreen,
     SaveImage,
     CopyImage,
     OpenImage,
@@ -169,6 +170,7 @@ impl ShortcutAction {
             Self::ZoomIn => KeyBinding::new(keys, ZoomIn, context),
             Self::ZoomOut => KeyBinding::new(keys, ZoomOut, context),
             Self::FitImage => KeyBinding::new(keys, FitImage, context),
+            Self::ToggleImageFullScreen => KeyBinding::new(keys, ToggleImageFullScreen, context),
             Self::SaveImage => KeyBinding::new(keys, SaveImage, context),
             Self::CopyImage => KeyBinding::new(keys, CopyImage, context),
             Self::OpenImage => KeyBinding::new(keys, OpenImage, context),
@@ -581,6 +583,16 @@ pub const SHORTCUTS: &[Shortcut] = &[
             other: "ctrl-0",
         },
         action: Some(ShortcutAction::FitImage),
+        context: Some("ImageViewer"),
+    },
+    Shortcut {
+        area: Area::Viewer,
+        label: "Full screen image",
+        keys: KeyChord {
+            mac: "ctrl-cmd-f",
+            other: "f11",
+        },
+        action: Some(ShortcutAction::ToggleImageFullScreen),
         context: Some("ImageViewer"),
     },
     Shortcut {
