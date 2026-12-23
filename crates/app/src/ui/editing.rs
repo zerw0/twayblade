@@ -3,8 +3,6 @@
 //! cancels. Return on an emptied message asks to delete it; Return again
 //! deletes it. The draft you were writing is kept aside and comes back afterwards.
 use crate::app::MatrixApp;
-use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::*;
 
@@ -143,21 +141,14 @@ impl MatrixApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let (weak, event_id) = (weak.clone(), event_id.clone());
-            dialog
-                .title("Delete this message for everyone?")
-                .description("It will be removed for everyone in the conversation.")
-                .ok_text("Delete")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("Cancel")
-                .show_cancel(true)
-                .on_ok(move |_, _, cx| {
-                    let _ = weak.update(cx, |this, cx| this.delete_message(event_id.clone(), cx));
-                    true
-                })
-        });
+        crate::ui::confirm_destructive(
+            "Delete this message for everyone?",
+            "It will be removed for everyone in the conversation.",
+            "Delete",
+            move |this, _, cx| this.delete_message(event_id.clone(), cx),
+            window,
+            cx,
+        );
     }
 
     fn delete_message(&mut self, event_id: String, cx: &mut Context<Self>) {

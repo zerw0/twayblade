@@ -339,28 +339,31 @@ impl MatrixApp {
             .into_any_element()
     }
 
-    /// Ending cannot be undone, so it asks first.
-    fn confirm_end_poll(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = window.prompt(
-            PromptLevel::Warning,
+    /// Ending cannot be undone, so it asks first, in the same dialog as
+    /// deleting a message.
+    pub(crate) fn confirm_end_poll(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::ui::confirm_destructive(
             "End this poll?",
-            Some("No one can vote after it ends, and everyone sees the final results."),
-            &["End Poll", "Cancel"],
+            "No one can vote after it ends, and everyone sees the final results.",
+            "End Poll",
+            move |this, window, cx| {
+                this.timeline_action(
+                    id.clone(),
+                    TimelineAction::EndPoll {
+                        message: id.clone(),
+                    },
+                    window,
+                    cx,
+                )
+            },
+            window,
             cx,
         );
-        cx.spawn_in(window, async move |view, cx| {
-            if answer.await == Ok(0) {
-                let _ = view.update_in(cx, |this, window, cx| {
-                    this.timeline_action(
-                        id.clone(),
-                        TimelineAction::EndPoll { message: id },
-                        window,
-                        cx,
-                    )
-                });
-            }
-        })
-        .detach();
     }
 
     /// Opens Create Poll for the selected room.

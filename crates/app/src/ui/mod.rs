@@ -645,6 +645,37 @@ pub(crate) fn toast(text: impl Into<SharedString>, window: &mut Window, cx: &mut
     );
 }
 
+/// Asks before an action on a message that can't be undone (deleting a
+/// picture, ending a poll): a window dialog with Cancel and a destructive
+/// button. It leaves the open thread, viewer and panels as they are.
+pub(crate) fn confirm_destructive(
+    title: &'static str,
+    description: &'static str,
+    action: &'static str,
+    on_confirm: impl Fn(&mut MatrixApp, &mut Window, &mut Context<MatrixApp>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<MatrixApp>,
+) {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::button::ButtonVariant;
+    let weak = cx.weak_entity();
+    let on_confirm = std::rc::Rc::new(on_confirm);
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let (weak, on_confirm) = (weak.clone(), on_confirm.clone());
+        dialog
+            .title(title)
+            .description(description)
+            .ok_text(action)
+            .ok_variant(ButtonVariant::Danger)
+            .cancel_text("Cancel")
+            .show_cancel(true)
+            .on_ok(move |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| on_confirm(this, window, cx));
+                true
+            })
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::count_changed;

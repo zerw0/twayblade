@@ -6152,3 +6152,57 @@ fn chat_settings_say_when_the_homeserver_refuses_link_previews(cx: &mut TestAppC
     })
     .expect("note after a refusal");
 }
+
+/// Ending a poll asks in the same window dialog as deleting a message, not a
+/// system alert, and Cancel leaves it open.
+#[gpui_kit::test]
+fn ending_a_poll_asks_in_a_dialog(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt;
+    let (window, app) = preview_window(cx);
+    let open = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let own = app.snapshot.user_id.clone();
+            crate::ui::polls::sample_polls(&mut app.snapshot.messages, &own);
+            let len = app.snapshot.messages.len();
+            // Only a sent poll can be ended.
+            app.snapshot.messages[len - 2].event_id = Some("$poll".into());
+            cx.notify();
+            app.snapshot.messages[len - 2].id.clone()
+        })
+    });
+    let press = |point: gpui_kit::Point<gpui_kit::Pixels>,
+                 window: &mut gpui_kit::Window,
+                 cx: &mut gpui_kit::App| {
+        window.pointer_move(point, None, cx);
+        window.pointer_down(point, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(point, gpui_kit::MouseButton::Left, cx);
+    };
+    // The preview disables the poll's buttons, so ask as End Poll does.
+    cx.update_window(window, |_, window, cx| {
+        let open = open.clone();
+        app.update(cx, |app, cx| app.confirm_end_poll(open, window, cx));
+    })
+    .expect("End Poll");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        use gpui_kit::component::WindowExt as _;
+        assert!(window.has_active_dialog(cx), "a window dialog asks");
+        // The dialog's own Cancel (a failed sample message has one too).
+        let point = window.find("cancel").bounds().center();
+        press(point, window, cx);
+    })
+    .expect("dialog");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        use gpui_kit::component::WindowExt as _;
+        assert!(!window.has_active_dialog(cx));
+        assert!(
+            window
+                .find(gpui_kit::SharedString::from(format!("poll-end-{open}")))
+                .visible()
+        );
+    })
+    .expect("after Cancel");
+}
