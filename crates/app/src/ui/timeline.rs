@@ -83,14 +83,18 @@ impl MatrixApp {
             && message.reply.is_none()
             && message.attachment.is_some();
         let surface = bubbles && !bare_image;
-        let on_bubble = if outgoing {
+        // Only an outgoing bubble has the accent fill. A bare picture's upload
+        // status sits on the window background, where the accent's foreground
+        // would be unreadable.
+        let on_accent = outgoing && surface;
+        let on_bubble = if on_accent {
             cx.theme().primary_foreground
         } else {
             cx.theme().foreground
         };
         // Secondary text on a bubble is tinted from its own foreground, so it
         // stays readable on the accent fill as well as the neutral one.
-        let on_bubble_muted = if outgoing {
+        let on_bubble_muted = if on_accent {
             on_bubble.opacity(0.78)
         } else {
             cx.theme().muted_foreground
@@ -965,9 +969,11 @@ impl MatrixApp {
                 .child(toolbar)
                 .test_support();
             // Beside a bubble the bar shares its top edge; on a text row it is
-            // centred on the first line.
+            // centred on the first line. A bare picture in the bubble style
+            // counts as a bubble: over its corner the bar would cover the
+            // picture's own Save and Open buttons.
             let gap = px(TOOLBAR_GAP);
-            match (surface, outgoing) {
+            match (bubbles, outgoing) {
                 (true, false) => line = line.child(zone.top_0().left(relative(1.)).pl(gap)),
                 (true, true) => line = line.child(zone.top_0().right(relative(1.)).pr(gap)),
                 (false, _) => {
@@ -1323,6 +1329,7 @@ impl MatrixApp {
         let id = message.id.clone();
         let event_id = message.event_id.clone();
         let editable = message.editable;
+        let deletable = message.deletable || editable;
         let readable = !message.body.is_empty()
             && matches!(
                 message.kind,
@@ -1436,23 +1443,30 @@ impl MatrixApp {
                     },
                 ));
             }
-            if editable && let Some(event_id) = event_id.clone() {
-                let (edit_view, edit_event) = (weak.clone(), event_id.clone());
-                let (delete_view, delete_event) = (weak.clone(), event_id);
-                menu = menu
-                    .separator()
-                    .item(PopupMenuItem::new("Edit").on_click(move |_, window, cx| {
+            if deletable && let Some(event_id) = event_id.clone() {
+                menu = menu.separator();
+                if editable {
+                    let (edit_view, edit_event) = (weak.clone(), event_id.clone());
+                    menu = menu.item(PopupMenuItem::new("Edit").on_click(move |_, window, cx| {
                         let _ = edit_view.update(cx, |this, cx| {
                             this.start_edit(edit_event.clone(), in_thread, window, cx)
                         });
-                    }))
-                    .item(
-                        PopupMenuItem::new("Delete…").on_click(move |_, window, cx| {
-                            let _ = delete_view.update(cx, |this, cx| {
+                    }));
+                }
+                let (delete_view, delete_event) = (weak.clone(), event_id);
+                menu = menu.item(
+                    PopupMenuItem::new("Delete…").on_click(move |_, window, cx| {
+                        let _ = delete_view.update(cx, |this, cx| {
+                            // Text is deleted by emptying it in the composer; other
+                            // messages have nothing to empty, so a dialog asks.
+                            if editable {
                                 this.request_delete(delete_event.clone(), in_thread, window, cx)
-                            });
-                        }),
-                    );
+                            } else {
+                                this.request_delete_message(delete_event.clone(), window, cx)
+                            }
+                        });
+                    }),
+                );
             }
             menu
         }

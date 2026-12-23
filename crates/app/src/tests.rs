@@ -2949,6 +2949,108 @@ fn the_message_menu_offers_actions_and_asks_before_deleting(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn your_pictures_can_be_deleted_after_a_dialog(cx: &mut TestAppContext) {
+    use gpui_kit::test::{TestEventExt, TestQueryExt};
+    let (window, app) = preview_window(cx);
+    let (id, event) = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let user = app.snapshot.user_id.clone();
+            let message = app
+                .snapshot
+                .messages
+                .iter_mut()
+                .find(|m| m.kind == crate::backend::MessageKind::Image && m.attachment.is_some())
+                .expect("a picture");
+            message.sender = user;
+            // No caption or quote: the picture stands bare, without a bubble.
+            message.body.clear();
+            message.reply = None;
+            message.editable = false;
+            message.deletable = true;
+            message.event_id = Some("$picture".into());
+            cx.notify();
+            (message.id.clone(), "$picture".to_owned())
+        })
+    });
+    let click_label = |label: &'static str, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let point = window.find_by_label(label).bounds().center();
+            window.pointer_move(point, None, cx);
+            window.pointer_down(point, gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(point, gpui_kit::MouseButton::Left, cx);
+        })
+        .expect(label);
+        cx.run_until_parked();
+    };
+    // In the bubble style the hover bar sits beside the picture, clear of the
+    // picture and the Save and Open buttons over its corner.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.hovered_message = Some(id.clone());
+            cx.notify();
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let bar = window
+            .find(gpui_kit::SharedString::from(format!(
+                "message-toolbar-{id}"
+            )))
+            .bounds();
+        let picture = window
+            .find(gpui_kit::SharedString::from(format!("image-{id}")))
+            .bounds();
+        let overlap = bar.intersect(&picture).size;
+        assert!(
+            overlap.width <= px(0.) || overlap.height <= px(0.),
+            "hover bar {bar:?} covers the picture {picture:?}"
+        );
+    })
+    .expect("hover bar beside the picture");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(
+            gpui_kit::SharedString::from(format!("message-row-{id}")),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .expect("right click");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find_by_label("Delete…").visible());
+        // A picture has no text to edit.
+        assert!(window.try_find_by_label("Edit").is_none());
+    })
+    .expect("menu");
+    click_label("Delete…", cx);
+    // A dialog asks, since there is no text to empty in the composer.
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(app.edit_session.is_none());
+        assert!(
+            app.snapshot
+                .messages
+                .iter()
+                .any(|m| m.event_id.as_deref() == Some(event.as_str()))
+        );
+    });
+    click_label("Delete", cx);
+    cx.update(|cx| {
+        assert!(
+            !app.read(cx)
+                .snapshot
+                .messages
+                .iter()
+                .any(|m| m.event_id.as_deref() == Some(event.as_str())),
+            "deleted after confirming"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn two_finger_swipe_right_replies_and_scrolls_do_not(cx: &mut TestAppContext) {
     use gpui_kit::test::TestQueryExt;
     use gpui_kit::{ScrollDelta, ScrollEvent, TouchPhase, point};

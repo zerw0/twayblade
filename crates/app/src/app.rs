@@ -526,6 +526,8 @@ pub(super) struct MatrixApp {
     selection_task: Option<Task<()>>,
     /// The message being edited in a composer, if any.
     pub edit_session: Option<crate::ui::editing::EditSession>,
+    /// A non-text message being deleted from its menu, until the backend answers.
+    pub deleting_message: Option<String>,
     /// The message the main composer's next send replies to.
     pub reply_to: Option<crate::ui::replying::ReplyDraft>,
     /// A draft to put back into a composer once a window is available.
@@ -975,6 +977,7 @@ impl MatrixApp {
             _subscriptions: subscriptions,
             selection_task: None,
             edit_session: None,
+            deleting_message: None,
             reply_to: None,
             edit_restore: None,
             visible_images: Default::default(),
