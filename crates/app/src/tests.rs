@@ -3021,6 +3021,9 @@ fn your_pictures_can_be_deleted_after_a_dialog(cx: &mut TestAppContext) {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find_by_label("Delete…").visible());
+        // The attachment's own Save and Open are in the menu too.
+        assert!(window.find_by_label("Save…").visible());
+        assert!(window.find_by_label("Open…").visible());
         // A picture has no text to edit.
         assert!(window.try_find_by_label("Edit").is_none());
     })

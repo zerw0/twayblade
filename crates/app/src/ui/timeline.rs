@@ -1385,11 +1385,23 @@ impl MatrixApp {
         let event_id = message.event_id.clone();
         let editable = message.editable;
         let deletable = message.deletable || editable;
+        // A picture's body is its caption, which is text worth copying too.
         let readable = !message.body.is_empty()
             && matches!(
                 message.kind,
-                MessageKind::Text | MessageKind::Emote | MessageKind::Notice
+                MessageKind::Text | MessageKind::Emote | MessageKind::Notice | MessageKind::Image
             );
+        // The same Save and Open as the buttons on the attachment, once sent.
+        let file = message
+            .attachment
+            .as_ref()
+            .filter(|_| {
+                !matches!(
+                    message.delivery,
+                    DeliveryState::Queued | DeliveryState::Failed
+                )
+            })
+            .map(|attachment| attachment.filename.clone());
         let body = message.body.clone();
         // The link in the message, and the link to the message itself.
         let address = model::message_link(message);
@@ -1398,6 +1410,7 @@ impl MatrixApp {
             .zip(self.navigation.selected_room.as_ref())
             .map(|(event, room)| format!("https://matrix.to/#/{room}/{event}"));
         let can_react = event_id.is_some() || self.preview;
+        let preview = self.preview;
         // Everyone's reactions, one row per person and emoji.
         let reactions = self.reaction_rows(message);
         move |mut menu, window, cx| {
@@ -1481,6 +1494,19 @@ impl MatrixApp {
                         crate::ui::toast("Text copied", window, cx);
                     }),
                 );
+            }
+            if let Some(filename) = file.clone() {
+                for (label, open) in [("Save…", false), ("Open…", true)] {
+                    let (weak, id, filename) = (weak.clone(), id.clone(), filename.clone());
+                    // Sample attachments have nothing to save, as on their buttons.
+                    menu = menu.item(PopupMenuItem::new(label).disabled(preview).on_click(
+                        move |_, window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.save_attachment(id.clone(), filename.clone(), open, window, cx)
+                            });
+                        },
+                    ));
+                }
             }
             if let Some(link) = address.clone() {
                 menu = menu.item(PopupMenuItem::new("Copy Link Address").on_click(
