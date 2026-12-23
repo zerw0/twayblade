@@ -50,6 +50,37 @@ where
         .into_any_element()
 }
 
+/// Distance a just-sent message rises, in points.
+const SEND_RISE: f32 = 14.;
+
+/// A message you just sent fading in as it rises into place from the
+/// composer. Ends at `rest` opacity (dimmed while it is still sending).
+pub(crate) fn send_in<E>(
+    element: E,
+    id: impl Into<ElementId>,
+    rest: f32,
+    reduce: bool,
+) -> AnyElement
+where
+    E: IntoElement + Styled + 'static,
+{
+    if reduce || SETTLED {
+        return element.opacity(rest).into_any_element();
+    }
+    element
+        .with_animation(
+            id,
+            Animation::new(ENTER).with_easing(ease_out),
+            move |element, t| {
+                element
+                    .opacity(rest * t)
+                    .relative()
+                    .top(px((1. - t) * SEND_RISE))
+            },
+        )
+        .into_any_element()
+}
+
 /// A count's new value rolling up into place, as NumberFlow does: it rises
 /// from below the pill's edge (which clips it) and fades in. `id` names
 /// this value, so each change plays once.

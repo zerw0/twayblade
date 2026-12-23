@@ -55,6 +55,54 @@ impl Run {
 }
 
 impl MatrixApp {
+    /// Marks our messages that appear while still sending, in the same room
+    /// or thread as before, as just sent, so they rise in once. The mark
+    /// clears after the motion, so a row rebuilt later (scrolled out of the
+    /// list and back) does not replay it.
+    pub(crate) fn note_sent_messages(
+        &mut self,
+        next: &crate::backend::Snapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let own = next.user_id.as_str();
+        let fresh = |before: &[crate::backend::Message], after: &[crate::backend::Message]| {
+            after
+                .iter()
+                .filter(|m| m.sender == own && m.delivery == DeliveryState::Queued)
+                .filter(|m| before.iter().all(|old| old.id != m.id))
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut sent = Vec::new();
+        if next.selected_room == self.snapshot.selected_room
+            && next.account_instance == self.snapshot.account_instance
+            && !self.snapshot.messages.is_empty()
+        {
+            sent.extend(fresh(&self.snapshot.messages, &next.messages));
+        }
+        if let (Some(old), Some(new)) = (&self.thread, &next.thread)
+            && old.room == new.room
+            && old.root.event_id.as_deref() == Some(new.root.as_str())
+        {
+            sent.extend(fresh(&old.messages, &new.messages));
+        }
+        if sent.is_empty() {
+            return;
+        }
+        self.sent_motion.extend(sent.iter().cloned());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::ui::motion::ENTER + std::time::Duration::from_millis(50))
+                .await;
+            let _ = this.update(cx, |this, _| {
+                for id in &sent {
+                    this.sent_motion.remove(id);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn message_body(
         &self,
         message: &crate::backend::Message,
@@ -838,12 +886,19 @@ impl MatrixApp {
             .gap(px(4.))
             .when(outgoing, |line| line.flex_row_reverse());
         // Not on the server yet (queued, uploading or failed): dimmed until sent.
-        line = line.child(
-            div()
-                .min_w_0()
-                .opacity(delivery_opacity(message.delivery))
-                .child(bubble),
-        );
+        // A message just sent from here rises in from the composer, once.
+        let rest = delivery_opacity(message.delivery);
+        let body = div().min_w_0().child(bubble);
+        line = line.child(if self.sent_motion.contains(&message.id) {
+            crate::ui::motion::send_in(
+                body,
+                SharedString::from(format!("sent-{}", message.id)),
+                rest,
+                self.snapshot.reduce_motion,
+            )
+        } else {
+            body.opacity(rest).into_any_element()
+        });
         // `focus` keys the button's focus handle, which `ui::focus` looks up.
         let action = |id: String,
                       focus: String,

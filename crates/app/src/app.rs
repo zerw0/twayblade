@@ -528,6 +528,8 @@ pub(super) struct MatrixApp {
     pub edit_session: Option<crate::ui::editing::EditSession>,
     /// A non-text message being deleted from its menu, until the backend answers.
     pub deleting_message: Option<String>,
+    /// Messages just sent from this window, which rise into place once.
+    pub sent_motion: std::collections::HashSet<String>,
     /// The message the main composer's next send replies to.
     pub reply_to: Option<crate::ui::replying::ReplyDraft>,
     /// A draft to put back into a composer once a window is available.
@@ -978,6 +980,7 @@ impl MatrixApp {
             selection_task: None,
             edit_session: None,
             deleting_message: None,
+            sent_motion: Default::default(),
             reply_to: None,
             edit_restore: None,
             visible_images: Default::default(),
@@ -1382,6 +1385,7 @@ impl MatrixApp {
             }
         });
         self.group_signatures = signatures;
+        self.note_sent_messages(&snapshot, cx);
         self.update_thread(snapshot.thread.as_ref(), cx);
         self.groups = groups;
         self.snapshot = snapshot;
